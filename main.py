@@ -46,16 +46,12 @@ def run_image_mode(image_path: str, pose_path: str,
 
         result = calc.calculate_distance(pose, point)
         result['pixel_coords'] = point
-
-        geo = calc.calculate_geometric_projection(pose, point)
-        result['geometric_distance'] = geo
-
-        fused = calc.fuse_distances([result['slant_distance'], geo])
-        result['fused_distance'] = fused
+        result['geometric_distance'] = result['horizontal_distance']
+        result['fused_distance'] = result['slant_distance']
 
         results.append(result)
 
-        _print_result(len(results), result, geo, fused)
+        _print_result(len(results), result)
 
         preview = _build_display(image, results)
         cv2.imshow("测距结果 (N=继续 Q=退出)", preview)
@@ -87,15 +83,15 @@ def _build_display(image, results):
     return img
 
 
-def _print_result(idx, result, geo, fused):
+def _print_result(idx, result):
     print(f"\n=== 点 {idx} 测距结果 ===")
     print(f"  像素坐标: {result['pixel_coords']}")
     print(f"  三角测距: {result['slant_distance']:.2f} m")
-    print(f"  几何投影: {geo:.2f} m")
-    print(f"  融合结果: {fused:.2f} m")
     print(f"  水平距离: {result['horizontal_distance']:.2f} m")
     print(f"  高度差:   {result['height_diff']:.2f} m")
     print(f"  世界坐标: {result['target_world_coords']}")
+    if not result.get('valid', True):
+        print(f"  ⚠ 无效测量 — 射线未与地面相交")
 
 
 def _save_output(image, results, src_path, output_dir):

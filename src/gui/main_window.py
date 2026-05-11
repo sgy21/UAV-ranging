@@ -563,9 +563,8 @@ class MainWindow(QMainWindow):
                 r = self._calculator.calculate_distance(pose, pt)
                 r['pixel_coords'] = pt
                 r['frame_idx'] = pt_data.get("frame_idx", 0)
-                geo = self._calculator.calculate_geometric_projection(pose, pt)
-                r['geometric_distance'] = geo
-                r['fused_distance'] = self._calculator.fuse_distances([r['slant_distance'], geo])
+                r['geometric_distance'] = r['horizontal_distance']
+                r['fused_distance'] = r['slant_distance']
                 self._results.append(r)
                 self._results_panel.add_result(pt, r)
             else:
@@ -646,6 +645,7 @@ class MainWindow(QMainWindow):
         return {"fx": self._camera.fx, "fy": self._camera.fy, "cx": self._camera.cx, "cy": self._camera.cy,
                 "width": self._camera.width, "height": self._camera.height,
                 "distortion": self._camera.distortion.tolist(),
+                "extrinsic_rotation": self._camera.extrinsic_rotation.tolist(),
                 "extrinsic_translation": self._camera.extrinsic_translation.tolist()}
 
     def _apply_camera_dict(self, d: dict):
@@ -653,6 +653,7 @@ class MainWindow(QMainWindow):
         cp = CameraParams(fx=d["fx"], fy=d["fy"], cx=d["cx"], cy=d["cy"],
                           width=d["width"], height=d["height"],
                           distortion=np.array(d.get("distortion", [0]*5), dtype=np.float32),
+                          extrinsic_rotation=np.array(d.get("extrinsic_rotation", [[1,0,0],[0,1,0],[0,0,1]]), dtype=np.float32),
                           extrinsic_translation=np.array(d.get("extrinsic_translation", [0, 0, 0]), dtype=np.float32))
         self._camera_panel.load_from_config(cp)
         self._camera_panel.params_changed.emit(cp)
@@ -687,10 +688,8 @@ class MainWindow(QMainWindow):
         result = self._calculator.calculate_distance(pose, point)
         result['pixel_coords'] = point
         result['frame_idx'] = self._video_frame_idx if self._is_video_mode else 0
-        geo = self._calculator.calculate_geometric_projection(pose, point)
-        result['geometric_distance'] = geo
-        fused = self._calculator.fuse_distances([result['slant_distance'], geo])
-        result['fused_distance'] = fused
+        result['geometric_distance'] = result['horizontal_distance']
+        result['fused_distance'] = result['slant_distance']
         self._results.append(result)
         self._results_panel.add_result(point, result)
         self._update_result_card(result, point)
@@ -700,6 +699,13 @@ class MainWindow(QMainWindow):
 
     def _update_result_card(self, result: dict, point: tuple):
         self._lbl_point.setText(f"像素坐标: ({point[0]}, {point[1]})")
+        if not result.get("valid", True):
+            self._lbl_slant.setText("斜距: 无地面交点")
+            self._lbl_horiz.setText("水平距离: —")
+            self._lbl_hdiff.setText("高度差: —")
+            self._lbl_world.setText("世界坐标: —")
+            self._lbl_uncert.setText("不确定度: —")
+            return
         self._lbl_slant.setText(f"斜距: {result['slant_distance']:.2f} m")
         self._lbl_horiz.setText(f"水平距离: {result['horizontal_distance']:.2f} m")
         self._lbl_hdiff.setText(f"高度差: {result['height_diff']:.2f} m")
@@ -886,11 +892,12 @@ class MainWindow(QMainWindow):
 
     def _on_hover_moved(self, x: int, y: int):
         if not self._calculator or not self._pose: return
-        try:
-            r = self._calculator.calculate_distance(self._pose, (x, y))
+        r = self._calculator.calculate_distance(self._pose, (x, y))
+        if r.get("valid"):
             self._status_label.setText(
                 f"预览 ({x},{y}): 斜距≈{r['slant_distance']:.1f}m ±{r.get('uncertainty',0):.1f}m")
-        except Exception: pass
+        else:
+            self._status_label.setText(f"预览 ({x},{y}): 无地面交点")
 
     # ═══════════════════════════════════════════════════════════════
     # 相机变更 (不变)
@@ -907,9 +914,8 @@ class MainWindow(QMainWindow):
         for i, (pt, old) in enumerate(zip(self._selected_points, self._results)):
             r = self._calculator.calculate_distance(pose, pt)
             r['pixel_coords'] = pt; r['frame_idx'] = old.get('frame_idx', 0)
-            geo = self._calculator.calculate_geometric_projection(pose, pt)
-            r['geometric_distance'] = geo
-            r['fused_distance'] = self._calculator.fuse_distances([r['slant_distance'], geo])
+            r['geometric_distance'] = r['horizontal_distance']
+            r['fused_distance'] = r['slant_distance']
             self._results[i] = r
         self._rebuild_results_table()
         self._status_label.setText(f"相机参数已更新 — {len(self._results)} 个结果已重算")

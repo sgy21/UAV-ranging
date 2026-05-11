@@ -1,6 +1,6 @@
 """图片/视频显示组件 — 缩放、选点、双向关联"""
 from PySide6.QtWidgets import QGraphicsView, QGraphicsScene
-from PySide6.QtGui import QPixmap, QImage, QPen, QColor, QPainter
+from PySide6.QtGui import QPixmap, QImage, QPen, QColor, QPainter, QFont, QBrush
 from PySide6.QtCore import Qt, Signal
 import cv2
 import numpy as np
@@ -107,9 +107,21 @@ class ImageViewer(QGraphicsView):
             self._scene.addLine(x, y - s, x, y + s, pen)
             r = 6 if hl else 5
             self._scene.addEllipse(x - r, y - r, r * 2, r * 2, pen)
+            # 序号标签 — 半透明底色圆 + 白字
+            label_x, label_y = x + 14, y - 14
+            bg_r = 11
+            bg = self._scene.addEllipse(label_x - bg_r, label_y - bg_r, bg_r * 2, bg_r * 2,
+                                         QPen(Qt.PenStyle.NoPen),
+                                         QBrush(QColor(0, 0, 0, 140)))
+            bg.setZValue(10)
             text = self._scene.addText(str(i + 1))
-            text.setDefaultTextColor(color)
-            text.setPos(x + 10, y - 22)
+            text.setDefaultTextColor(QColor(255, 255, 255))
+            font = QFont()
+            font.setPixelSize(14)
+            font.setBold(True)
+            text.setFont(font)
+            text.setPos(label_x - 5, label_y - 10)
+            text.setZValue(11)
 
     # ── 鼠标事件 ──────────────────────────────────────────────
 
@@ -184,3 +196,17 @@ class ImageViewer(QGraphicsView):
     def reset_zoom(self):
         if self._pixmap_item:
             self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def render_annotated(self) -> np.ndarray:
+        """将当前场景（含标注）渲染为 BGR numpy 数组，用于保存"""
+        rect = self._scene.sceneRect()
+        w, h = int(rect.width()), int(rect.height())
+        img = QImage(w, h, QImage.Format.Format_RGB888)
+        img.fill(Qt.GlobalColor.black)
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._scene.render(painter, rect, rect)
+        painter.end()
+        ptr = img.constBits()
+        arr = np.ndarray(shape=(h, w, 3), dtype=np.uint8, buffer=ptr, strides=(w * 3, 3, 1)).copy()
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)

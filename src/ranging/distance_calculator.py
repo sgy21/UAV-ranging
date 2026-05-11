@@ -55,28 +55,37 @@ class DistanceCalculator:
         ).as_matrix()
         return R_drone @ self.camera_params.extrinsic_rotation
 
+    def _world_ray(self, pose: DronePose, u: float, v: float) -> tuple[np.ndarray, float, bool]:
+        """世界坐标系射线-地平面求交。返回 (world_vec, t, valid)。valid=False 表示无地面交点。"""
+        x_cam = (u - self.camera_params.cx) / self.camera_params.fx
+        y_cam = (v - self.camera_params.cy) / self.camera_params.fy
+        R = self._build_world_rotation(pose)
+        world_vec = R @ np.array([x_cam, y_cam, 1.0])
+        if world_vec[2] >= -1e-6:
+            return world_vec, -1.0, False
+        t = pose.height / (-world_vec[2])
+        return world_vec, t, True
+
     def _estimate_uncertainty(self, pose: DronePose, u: float, v: float) -> float:
-        """像素扰动法估算 1-pixel 误差引起的距离不确定度 (m)"""
-        eps = 1.0
+        """像素扰动 + 高度误差传播，估算距离不确定度 (m)"""
         d_ref = self.compute_slant_range(pose, u, v)
         if d_ref is None:
             return 0.0
+        eps = 1.0
         ds = []
         for du, dv in [(eps, 0), (-eps, 0), (0, eps), (0, -eps)]:
             d = self.compute_slant_range(pose, u + du, v + dv)
             if d is not None:
                 ds.append(abs(d - d_ref))
-        return float(np.mean(ds)) if ds else 0.0
+        sigma_pixel = float(np.mean(ds)) if ds else 0.0
+        sigma_height = d_ref / pose.height * 1.0
+        return float(np.sqrt(sigma_pixel ** 2 + sigma_height ** 2))
 
     def compute_slant_range(self, pose: DronePose, u: float, v: float) -> float | None:
         """核心方法 — 计算从相机到射线-地平面交点的斜距。射线指天时返回 None。"""
-        x_cam = (u - self.camera_params.cx) / self.camera_params.fx
-        y_cam = (v - self.camera_params.cy) / self.camera_params.fy
-        R = self._build_world_rotation(pose)
-        world_vec = R @ np.array([x_cam, y_cam, 1.0])
-        if world_vec[2] >= 0:
-            return None  # 射线指向地平线以上，无地面交点
-        t = pose.height / (-world_vec[2])
+        world_vec, t, valid = self._world_ray(pose, u, v)
+        if not valid:
+            return None
         return float(np.linalg.norm(t * world_vec))
 
     # ── 公开测距方法 ──────────────────────────────────────
@@ -84,22 +93,19 @@ class DistanceCalculator:
     def calculate_distance(self, pose: DronePose, point: tuple[int, int]) -> dict:
         """三角测距 — 畸变校正 + 世界射线 + 地平面交点"""
         u, v = self._undistort_point(point)
-        x_cam = (u - self.camera_params.cx) / self.camera_params.fx
-        y_cam = (v - self.camera_params.cy) / self.camera_params.fy
+        world_vec, t, valid = self._world_ray(pose, u, v)
+        if not valid:
+            return {"valid": False, "slant_distance": -1.0, "horizontal_distance": -1.0,
+                    "height_diff": round(pose.height, 2),
+                    "target_world_coords": (0.0, 0.0, 0.0), "uncertainty": 0.0}
 
-        R = self._build_world_rotation(pose)
-        world_vec = R @ np.array([x_cam, y_cam, 1.0])
-
-        valid = world_vec[2] < -1e-6  # 射线必须向下，才能与地面相交
-        t = pose.height / (-world_vec[2])
         tw = t * world_vec
-
         sd = float(np.linalg.norm(tw))
         hd = float(np.linalg.norm(tw[:2]))
-        uncertainty = self._estimate_uncertainty(pose, u, v) if valid else 0.0
+        uncertainty = self._estimate_uncertainty(pose, u, v)
 
         return {
-            "valid": valid,
+            "valid": True,
             "slant_distance": round(sd, 2),
             "horizontal_distance": round(hd, 2),
             "height_diff": round(pose.height, 2),
@@ -108,15 +114,11 @@ class DistanceCalculator:
         }
 
     def calculate_geometric_projection(self, pose: DronePose, point: tuple[int, int]) -> float:
-        """几何投影 — 世界射线与地平面交点的水平距离"""
+        """几何投影 — 世界射线与地平面交点的水平距离。无交点返回 -1。"""
         u, v = self._undistort_point(point)
-        x_cam = (u - self.camera_params.cx) / self.camera_params.fx
-        y_cam = (v - self.camera_params.cy) / self.camera_params.fy
-        R = self._build_world_rotation(pose)
-        world_vec = R @ np.array([x_cam, y_cam, 1.0])
-        if abs(world_vec[2]) < 1e-6:
-            return -1.0  # 射线平行地平面，返回无效标记
-        t = pose.height / (-world_vec[2])
+        world_vec, t, valid = self._world_ray(pose, u, v)
+        if not valid:
+            return -1.0
         return float(np.linalg.norm(t * world_vec[:2]))
 
     def calculate_motion_parallax(self, current_frame: np.ndarray, current_pose: DronePose,
