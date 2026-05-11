@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Virtual environment
+.venv/
+venv/
+
+# Generated output
+output/
+
+# Logs
+logs/
+
+# IDE
+.idea/
+.vscode/

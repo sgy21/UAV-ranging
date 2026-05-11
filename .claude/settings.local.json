@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(start \"\" \"c:\\\\Users\\\\27695\\\\Desktop\\\\66\\\\00 收件箱\\\\画板\\\\chart-craft\\\\0510-IMU信号净化架构.html\")",
+      "Bash(where opencode *)",
+      "Bash(powershell.exe -Command \"opencode.exe --version 2>&1\")"
+    ]
+  }
+}

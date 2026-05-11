@@ -1,0 +1,69 @@
+# 相机参数配置
+
+camera_params:
+  # 相机型号和基本参数
+  model: "generic_camera"
+  resolution:
+    width: 1920
+    height: 1080
+  fps: 30
+  
+  # 相机内参矩阵 (通过标定获得)
+  intrinsic:
+    fx: 1200.0  # 焦距x (像素)
+    fy: 1200.0  # 焦距y (像素)
+    cx: 960.0   # 主点x (像素)
+    cy: 540.0   # 主点y (像素)
+  
+  # 畸变系数 [k1, k2, p1, p2, k3]
+  distortion: [0.1, -0.05, 0.001, 0.001, 0.0]
+  
+  # 相机外参 (相对于无人机机体坐标系)
+  extrinsic:
+    # 旋转矩阵 (3x3)
+    rotation_matrix: [
+      [1.0, 0.0, 0.0],
+      [0.0, 0.866, -0.5],  # 30度俯仰角
+      [0.0, 0.5, 0.866]
+    ]
+    
+    # 平移向量 [x, y, z] (米)
+    translation: [0.0, 0.0, -0.1]  # 相机位于机体下方10cm
+
+# 无人机安装参数
+drone_params:
+  # 飞行高度范围
+  altitude_range:
+    min: 50.0   # 最小飞行高度(米)
+    max: 500.0  # 最大飞行高度(米)
+    
+  # 相机安装角度
+  camera_mount:
+    pitch: -30.0  # 俯仰角(度)，负值表示向下
+    roll: 0.0     # 横滚角(度)
+    yaw: 0.0      # 偏航角(度)
+    
+  # GPS和IMU参数
+  sensors:
+    gps_accuracy: 3.0      # GPS精度(米)
+    imu_update_rate: 100   # IMU更新频率(Hz)
+    barometer_accuracy: 1.0 # 气压计精度(米)
+
+# 标定参数
+calibration:
+  # 标定板参数
+  checkerboard:
+    pattern_size: [9, 6]  # 内角点数量
+    square_size: 0.025    # 方格大小(米)
+    
+  # 标定图像数量
+  num_images: 20
+  
+  # 标定精度要求
+  reprojection_error_threshold: 0.5  # 重投影误差阈值(像素)
+  
+  # 自动标定
+  auto_calibration:
+    enabled: true
+    min_images: 10
+    max_images: 50 

@@ -1,0 +1,972 @@
+"""主窗口 — 左固定控制面板 + 右内容区 (UI 改造版, 业务逻辑不变)"""
+import json
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtWidgets import (
+    QMainWindow, QSplitter, QTabWidget, QToolBar,
+    QFileDialog, QMessageBox, QStatusBar, QLabel,
+    QVBoxLayout, QWidget, QHBoxLayout, QLineEdit,
+    QSlider, QPushButton, QScrollArea, QFrame, QSizePolicy,
+)
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QKeySequence, QDoubleValidator
+import cv2
+import numpy as np
+
+from src.pose import DronePose
+from src.ranging import CameraParams, DistanceCalculator, ErrorEvaluator
+from src.utils.gps_utils import GeodeticCoord, calculate_reference_distances
+from src.gui.image_viewer import ImageViewer
+from src.gui.results_panel import ResultsPanel
+from src.gui.camera_panel import CameraPanel
+from src.gui.pose_panel import PosePanel
+from src.gui.video_worker import VideoWorker
+
+LEFT_WIDTH = 280
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("无人机选点测距系统")
+        self.resize(1400, 850)
+
+        self._camera: CameraParams | None = None
+        self._calculator: DistanceCalculator | None = None
+        self._pose: DronePose | None = None
+        self._results: list[dict] = []
+        self._selected_points: list[tuple] = []
+        self._image_path: str = ""
+        self._pose_path: str = ""
+
+        self._video_worker: VideoWorker | None = None
+        self._video_path: str = ""
+        self._video_frame_idx: int = 0
+        self._video_total_frames: int = 0
+        self._current_frame: np.ndarray | None = None
+        self._is_video_mode: bool = False
+        self._frame_counter: int = 0
+
+        self._camera_gps: GeodeticCoord | None = None
+        self._selected_row: int = -1
+
+        self._setup_ui()
+        self._load_default_config()
+        self._connect_signals()
+
+    # ═══════════════════════════════════════════════════════════════
+    # UI 搭建
+    # ═══════════════════════════════════════════════════════════════
+
+    def _setup_ui(self):
+        self._setup_menu()
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ── 左侧控制面板 (固定宽度) ──
+        left = self._build_left_panel()
+        root.addWidget(left)
+
+        # ── 右侧内容区 ──
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+
+        # 右侧顶部状态行
+        self._right_status = QLabel("当前显示：图像预览")
+        self._right_status.setStyleSheet(
+            "background: #F5F5F5; padding: 5px 12px; font-size: 12px; color: #666; border-bottom: 1px solid #E8E8E8;")
+        right_layout.addWidget(self._right_status)
+
+        # 选点模式控制条
+        mode_bar = QWidget()
+        mb_layout = QHBoxLayout(mode_bar)
+        mb_layout.setContentsMargins(8, 2, 8, 2)
+        mb_layout.setSpacing(8)
+        self._lbl_mode = QLabel("当前模式: 浏览")
+        self._lbl_mode.setStyleSheet("font-size: 12px; color: #1565C0; font-weight: bold;")
+        self._btn_mode_toggle = QPushButton("进入选点模式")
+        self._btn_mode_toggle.setProperty("btn", "primary")
+        self._btn_mode_toggle.setCheckable(True)
+        self._btn_mode_toggle.toggled.connect(self._on_mode_toggled)
+        mb_layout.addWidget(self._lbl_mode)
+        mb_layout.addWidget(self._btn_mode_toggle)
+        mb_layout.addStretch()
+        right_layout.addWidget(mode_bar)
+
+        # 图像显示区 (含视频控制条)
+        image_area = QWidget()
+        ia_layout = QVBoxLayout(image_area)
+        ia_layout.setContentsMargins(0, 0, 0, 0)
+        ia_layout.setSpacing(0)
+        self._viewer = ImageViewer()
+        ia_layout.addWidget(self._viewer, stretch=1)
+
+        # 视频控制条
+        self._video_controls = QWidget()
+        vc_layout = QHBoxLayout(self._video_controls)
+        vc_layout.setContentsMargins(4, 2, 4, 2)
+        self._btn_play = QPushButton("播放")
+        self._btn_play.setProperty("btn", "primary")
+        self._btn_play.clicked.connect(self._toggle_video_play)
+        self._video_slider = QSlider(Qt.Orientation.Horizontal)
+        self._video_slider.sliderMoved.connect(self._seek_video)
+        self._lbl_frame = QLabel("帧: 0/0")
+        vc_layout.addWidget(self._btn_play)
+        vc_layout.addWidget(self._video_slider)
+        vc_layout.addWidget(self._lbl_frame)
+        self._video_controls.setVisible(False)
+        ia_layout.addWidget(self._video_controls)
+
+        # 标签页 (包裹在 QScrollArea 中, 允许 splitter 压缩)
+        self._tabs = QTabWidget()
+        self._results_panel = ResultsPanel()
+        self._camera_panel = CameraPanel()
+        self._pose_panel = PosePanel()
+        self._tabs.addTab(self._results_panel, "测距结果")
+        self._tabs.addTab(self._camera_panel, "相机参数")
+        self._tabs.addTab(self._pose_panel, "姿态数据")
+
+        tab_wrapper = QScrollArea()
+        tab_wrapper.setWidgetResizable(True)
+        tab_wrapper.setWidget(self._tabs)
+        tab_wrapper.setFrameShape(QFrame.Shape.NoFrame)
+
+        # 分割器 — 图片区与标签页可拖动调整比例, 默认 3:1
+        self._content_splitter = QSplitter(Qt.Orientation.Vertical)
+        self._content_splitter.addWidget(image_area)
+        self._content_splitter.addWidget(tab_wrapper)
+        self._content_splitter.setStretchFactor(0, 3)
+        self._content_splitter.setStretchFactor(1, 1)
+        self._content_splitter.setChildrenCollapsible(False)
+        right_layout.addWidget(self._content_splitter, stretch=1)
+
+        root.addWidget(right, stretch=1)
+
+        # ── 状态栏 ──
+        self._status = QStatusBar()
+        self.setStatusBar(self._status)
+        self._status_label = QLabel("相机配置已加载 | 请打开图片/视频文件，然后加载姿态文件")
+        self._status_label.setStyleSheet("color: #888888;")
+        self._status.addWidget(self._status_label)
+
+    def _build_left_panel(self) -> QWidget:
+        """构建左侧固定宽度控制面板，4 个模块卡片"""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(LEFT_WIDTH)
+        scroll.setStyleSheet("QScrollArea { border: none; background: #F5F5F5; }")
+
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        layout.addWidget(self._card_file_ops())
+        layout.addWidget(self._card_params())
+        layout.addWidget(self._card_gps_ref())
+        layout.addWidget(self._card_results())
+        layout.addWidget(self._card_preview())
+        layout.addStretch()
+
+        scroll.setWidget(container)
+        return scroll
+
+    def _make_card(self, title: str) -> tuple[QVBoxLayout, QFrame]:
+        """创建模块卡片：白色背景 + 边框 + 标题"""
+        card = QFrame()
+        card.setProperty("card", True)
+        card.setStyleSheet("QFrame[card=\"true\"] { background: #FFFFFF; border: 1px solid #E8E8E8; border-radius: 4px; }")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(10, 8, 10, 10)
+        card_layout.setSpacing(6)
+        lbl = QLabel(title)
+        lbl.setStyleSheet("font-weight: bold; font-size: 14px; color: #333; padding-bottom: 2px;")
+        card_layout.addWidget(lbl)
+        return card_layout, card
+
+    def _card_file_ops(self) -> QFrame:
+        layout, card = self._make_card("文件操作")
+        for label, slot, btn_type in [
+            ("打开图片", self._open_image, "primary"),
+            ("打开视频", self._open_video, "primary"),
+            ("打开姿态文件", self._open_pose, "secondary"),
+        ]:
+            btn = QPushButton(label)
+            btn.setProperty("btn", btn_type)
+            btn.clicked.connect(slot)
+            layout.addWidget(btn)
+        sep = QLabel("")
+        sep.setFixedHeight(2)
+        layout.addWidget(sep)
+        btn = QPushButton("保存工程")
+        btn.setProperty("btn", "secondary")
+        btn.clicked.connect(self._save_project)
+        layout.addWidget(btn)
+        return card
+
+    def _card_params(self) -> QFrame:
+        layout, card = self._make_card("参数配置")
+        self._lbl_fx = QLabel("fx: 1200.0"); layout.addWidget(self._lbl_fx)
+        self._lbl_fy = QLabel("fy: 1200.0"); layout.addWidget(self._lbl_fy)
+        self._lbl_cx = QLabel("cx: 960.0"); layout.addWidget(self._lbl_cx)
+        self._lbl_cy = QLabel("cy: 540.0"); layout.addWidget(self._lbl_cy)
+
+        layout.addWidget(QLabel(""))
+        hint = QLabel("完整参数编辑 → 右侧「相机参数」标签页")
+        hint.setProperty("role", "hint")
+        layout.addWidget(hint)
+        return card
+
+    def _card_gps_ref(self) -> QFrame:
+        layout, card = self._make_card("GPS参考")
+
+        lbl_cam = QLabel("相机GPS")
+        lbl_cam.setStyleSheet("font-size: 12px; color: #555; font-weight: bold;")
+        layout.addWidget(lbl_cam)
+
+        self._gps_cam_lat = self._make_gps_input("纬度:", "°")
+        self._gps_cam_lon = self._make_gps_input("经度:", "°")
+        self._gps_cam_alt = self._make_gps_input("高度:", " m")
+
+        self._gps_cam_lat._input.textChanged.connect(self._on_camera_gps_changed)
+        self._gps_cam_lon._input.textChanged.connect(self._on_camera_gps_changed)
+        self._gps_cam_alt._input.textChanged.connect(self._on_camera_gps_changed)
+
+        layout.addWidget(self._gps_cam_lat)
+        layout.addWidget(self._gps_cam_lon)
+        layout.addWidget(self._gps_cam_alt)
+
+        sep = QLabel("")
+        sep.setFixedHeight(3)
+        layout.addWidget(sep)
+
+        lbl_pt = QLabel("已选点GPS")
+        lbl_pt.setStyleSheet("font-size: 12px; color: #555; font-weight: bold;")
+        layout.addWidget(lbl_pt)
+
+        self._gps_pt_lat = self._make_gps_input("纬度:", "°")
+        self._gps_pt_lon = self._make_gps_input("经度:", "°")
+        self._gps_pt_alt = self._make_gps_input("高度:", " m")
+
+        layout.addWidget(self._gps_pt_lat)
+        layout.addWidget(self._gps_pt_lon)
+        layout.addWidget(self._gps_pt_alt)
+
+        self._btn_save_pt_gps = QPushButton("保存选点GPS")
+        self._btn_save_pt_gps.setProperty("btn", "secondary")
+        self._btn_save_pt_gps.clicked.connect(self._save_point_gps)
+        layout.addWidget(self._btn_save_pt_gps)
+
+        return card
+
+    @staticmethod
+    def _make_gps_input(label: str, unit: str) -> QWidget:
+        w = QWidget()
+        lo = QHBoxLayout(w)
+        lo.setContentsMargins(0, 0, 0, 0)
+        lo.setSpacing(2)
+        lbl = QLabel(label)
+        lbl.setStyleSheet("font-size: 12px;")
+        le = QLineEdit()
+        le.setPlaceholderText("—")
+        le.setMaximumWidth(80)
+        le.setStyleSheet("padding: 2px 4px; border: 1px solid #D0D0D0; border-radius: 3px;")
+        ul = QLabel(unit)
+        ul.setStyleSheet("font-size: 12px; color: #888;")
+        lo.addWidget(lbl)
+        lo.addWidget(le)
+        lo.addWidget(ul)
+        lo.addStretch()
+        w._input = le
+        return w
+
+    def _card_results(self) -> QFrame:
+        layout, card = self._make_card("结果信息")
+        self._lbl_point = QLabel("像素坐标: —")
+        self._lbl_slant = QLabel("斜距: —")
+        self._lbl_horiz = QLabel("水平距离: —")
+        self._lbl_hdiff = QLabel("高度差: —")
+        self._lbl_world = QLabel("世界坐标: —")
+        self._lbl_uncert = QLabel("不确定度: —")
+        self._lbl_ref_gps = QLabel("参考(GPS): —")
+        self._lbl_ref_mixed = QLabel("参考(混合): —")
+        self._lbl_err_abs = QLabel("绝对误差: —")
+        self._lbl_err_rel = QLabel("相对误差: —")
+        for w in [self._lbl_point, self._lbl_slant, self._lbl_horiz,
+                   self._lbl_hdiff, self._lbl_world, self._lbl_uncert,
+                   self._lbl_ref_gps, self._lbl_ref_mixed,
+                   self._lbl_err_abs, self._lbl_err_rel]:
+            w.setStyleSheet("font-size: 12px; padding: 1px 0;")
+            layout.addWidget(w)
+        return card
+
+    def _card_preview(self) -> QFrame:
+        layout, card = self._make_card("辅助预览")
+        hint = QLabel("加载后将显示预览缩略图")
+        hint.setProperty("role", "hint")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setMinimumHeight(80)
+        layout.addWidget(hint)
+        return card
+
+    # ═══════════════════════════════════════════════════════════════
+    # 菜单
+    # ═══════════════════════════════════════════════════════════════
+
+    def _setup_menu(self):
+        menu = self.menuBar()
+        file_menu = menu.addMenu("文件(&F)")
+        for label, slot, shortcut in [
+            ("打开图片(&I)...", self._open_image, "Ctrl+I"),
+            ("打开视频(&V)...", self._open_video, "Ctrl+V"),
+            ("打开姿态(&P)...", self._open_pose, "Ctrl+P"),
+            ("", None, None),
+            ("保存工程(&S)...", self._save_project, "Ctrl+S"),
+            ("加载工程(&L)...", self._load_project, "Ctrl+L"),
+            ("", None, None),
+            ("导出结果 CSV(&E)...", self._export_csv, "Ctrl+E"),
+            ("", None, None),
+            ("退出(&Q)", self.close, "Ctrl+Q"),
+        ]:
+            if not label:
+                file_menu.addSeparator()
+            else:
+                act = QAction(label, self)
+                if shortcut:
+                    act.setShortcut(QKeySequence(shortcut))
+                act.triggered.connect(slot)
+                file_menu.addAction(act)
+
+    # ═══════════════════════════════════════════════════════════════
+    # 信号 (保持不变)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _connect_signals(self):
+        self._viewer.point_candidate.connect(self._on_point_candidate)
+        self._viewer.point_cleared.connect(self._on_points_cleared)
+        self._viewer.point_removed.connect(self._on_point_removed)
+        self._viewer.hover_moved.connect(self._on_hover_moved)
+        self._camera_panel.params_changed.connect(self._on_camera_changed)
+        self._pose_panel.pose_changed.connect(self._on_pose_changed)
+        self._results_panel.clear_requested.connect(self._clear_all)
+        self._results_panel.export_requested.connect(self._export_csv)
+        self._results_panel.row_selected.connect(self._on_table_row_selected)
+        self._results_panel.remove_row_requested.connect(self._on_remove_row)
+
+    def _on_mode_toggled(self, checked: bool):
+        self._viewer.set_selection_mode(checked)
+        if checked:
+            self._btn_mode_toggle.setText("退出选点模式")
+            self._btn_mode_toggle.setProperty("btn", "danger")
+            self._lbl_mode.setText("当前模式: 选点")
+            self._lbl_mode.setStyleSheet("font-size: 12px; color: #C62828; font-weight: bold;")
+        else:
+            self._btn_mode_toggle.setText("进入选点模式")
+            self._btn_mode_toggle.setProperty("btn", "primary")
+            self._lbl_mode.setText("当前模式: 浏览")
+            self._lbl_mode.setStyleSheet("font-size: 12px; color: #1565C0; font-weight: bold;")
+        # 强制刷新按钮样式
+        self._btn_mode_toggle.style().unpolish(self._btn_mode_toggle)
+        self._btn_mode_toggle.style().polish(self._btn_mode_toggle)
+
+    # ═══════════════════════════════════════════════════════════════
+    # 默认配置 (不变)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _load_default_config(self):
+        try:
+            self._camera = CameraParams.from_yaml("config/camera.yaml")
+            self._calculator = DistanceCalculator(self._camera)
+            self._camera_panel.load_from_config(self._camera)
+            self._sync_param_labels()
+            self._status_label.setText("相机配置已加载 | 请打开图片/视频文件，然后加载姿态文件")
+        except Exception as e:
+            self._status_label.setText(f"配置加载失败: {e}")
+
+    def _sync_param_labels(self):
+        if self._camera:
+            self._lbl_fx.setText(f"fx: {self._camera.fx:.1f}")
+            self._lbl_fy.setText(f"fy: {self._camera.fy:.1f}")
+            self._lbl_cx.setText(f"cx: {self._camera.cx:.1f}")
+            self._lbl_cy.setText(f"cy: {self._camera.cy:.1f}")
+
+    # ═══════════════════════════════════════════════════════════════
+    # 文件操作 (不变)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _open_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开图片", "",
+            "图片文件 (*.jpg *.jpeg *.png *.bmp *.webp *.tiff *.tif);;所有文件 (*)")
+        if not path: return
+        img = cv2.imread(path)
+        if img is None:
+            QMessageBox.warning(self, "错误", f"无法加载图片: {path}")
+            return
+        self._stop_video_worker()
+        self._image_path = path
+        self._is_video_mode = False
+        self._video_controls.setVisible(False)
+        self._clear_all()
+        self._current_frame = img.copy()
+        self._viewer.load_image(img)
+        self._right_status.setText("当前显示：图像预览")
+        self._update_status()
+        self._tabs.setCurrentWidget(self._results_panel)
+
+    def _open_video(self):
+        path, _ = QFileDialog.getOpenFileName(self, "打开视频", "data", "视频 (*.mp4 *.avi *.mov *.mkv)")
+        if not path: return
+        cap = cv2.VideoCapture(path)
+        if not cap.isOpened():
+            QMessageBox.warning(self, "错误", f"无法打开视频: {path}")
+            return
+        ret, frame = cap.read()
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        cap.release()
+        if not ret:
+            QMessageBox.warning(self, "错误", "无法读取视频帧")
+            return
+        self._video_path = path
+        self._is_video_mode = True
+        self._video_total_frames = total
+        self._video_frame_idx = 0
+        self._frame_counter = 0
+        self._clear_all()
+        self._current_frame = frame.copy()
+        self._viewer.load_image(frame)
+        self._video_controls.setVisible(True)
+        self._video_slider.setRange(0, total - 1)
+        self._video_slider.setValue(0)
+        self._lbl_frame.setText(f"帧: 1/{total}")
+        self._btn_play.setText("播放")
+        self._start_video_worker(path)
+        self._right_status.setText(f"当前显示：视频 — {Path(path).name}")
+        self._update_status()
+        self._tabs.setCurrentWidget(self._results_panel)
+
+    def _open_pose(self):
+        path, _ = QFileDialog.getOpenFileName(self, "打开姿态文件", "data", "JSON/CSV (*.json *.csv)")
+        if not path: return
+        if self._pose_panel.load_pose_file(path):
+            self._pose = self._pose_panel.current_pose()
+            self._pose_path = path
+            self._update_status()
+
+    def _export_csv(self):
+        path, _ = QFileDialog.getSaveFileName(self, "导出结果", "output/results.csv", "CSV (*.csv)")
+        if not path: return
+        try:
+            with open(path, 'w', encoding='utf-8-sig') as f:
+                f.write(self._results_panel.to_csv())
+            self._status_label.setText(f"结果已导出: {path}")
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"导出失败: {e}")
+
+    # ═══════════════════════════════════════════════════════════════
+    # 工程文件 (不变)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _save_project(self):
+        if not self._results:
+            QMessageBox.information(self, "提示", "没有可保存的测距结果")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "保存工程", "output/project.json", "JSON (*.json)")
+        if not path: return
+        project = {
+            "version": "1.0", "saved_at": datetime.now().isoformat(),
+            "source": {
+                "type": "video" if self._is_video_mode else "image",
+                "path": self._image_path or self._video_path,
+            },
+            "pose": {"path": self._pose_path, "snapshot": self._pose_to_dict(self._pose) if self._pose else None},
+            "camera": self._camera_to_dict(),
+            "camera_gps": {
+                "latitude": self._camera_gps.latitude,
+                "longitude": self._camera_gps.longitude,
+                "altitude": self._camera_gps.altitude,
+            } if self._camera_gps else None,
+            "points": [
+                {"pixel_x": pt[0], "pixel_y": pt[1], "frame_idx": res.get("frame_idx", 0),
+                 "results": {
+                     "slant_distance": res.get("slant_distance", 0),
+                     "geometric_distance": res.get("geometric_distance", 0),
+                     "fused_distance": res.get("fused_distance", 0),
+                     "horizontal_distance": res.get("horizontal_distance", 0),
+                     "height_diff": res.get("height_diff", 0),
+                     "world_coords": list(res.get("target_world_coords", [0, 0, 0])),
+                 }}
+                for pt, res in zip(self._selected_points, self._results)
+            ],
+            "points_gps": [
+                self._results_panel.get_row_gps(i)
+                for i in range(len(self._results))
+            ],
+        }
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(project, f, ensure_ascii=False, indent=2)
+            self._status_label.setText(f"工程已保存: {path}")
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"保存失败: {e}")
+
+    def _load_project(self):
+        path, _ = QFileDialog.getOpenFileName(self, "加载工程", "output", "JSON (*.json)")
+        if not path: return
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                proj = json.load(f)
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"读取失败: {e}")
+            return
+        src = proj.get("source", {})
+        src_path = src.get("path", "")
+        if not src_path or not Path(src_path).exists():
+            QMessageBox.warning(self, "警告", f"源文件不存在: {src_path}\n请手动打开后重新加载工程")
+            return
+        if src.get("type") == "video":
+            self._open_video_at(src_path)
+        else:
+            img = cv2.imread(src_path)
+            if img is None:
+                QMessageBox.warning(self, "错误", f"无法加载: {src_path}")
+                return
+            self._image_path = src_path
+            self._is_video_mode = False
+            self._video_controls.setVisible(False)
+            self._clear_all()
+            self._current_frame = img.copy()
+            self._viewer.load_image(img)
+        pose_data = proj.get("pose", {})
+        pose_path = pose_data.get("path", "")
+        if pose_path and Path(pose_path).exists():
+            self._open_pose_at(pose_path)
+        cam_data = proj.get("camera")
+        if cam_data and self._camera:
+            self._apply_camera_dict(cam_data)
+        points = proj.get("points", [])
+        self._selected_points.clear(); self._results.clear(); self._results_panel.clear()
+        for pt_data in points:
+            px, py = pt_data["pixel_x"], pt_data["pixel_y"]
+            pt = (px, py)
+            self._selected_points.append(pt)
+            if self._calculator and self._pose:
+                pose = self._get_current_pose()
+                r = self._calculator.calculate_distance(pose, pt)
+                r['pixel_coords'] = pt
+                r['frame_idx'] = pt_data.get("frame_idx", 0)
+                geo = self._calculator.calculate_geometric_projection(pose, pt)
+                r['geometric_distance'] = geo
+                r['fused_distance'] = self._calculator.fuse_distances([r['slant_distance'], geo])
+                self._results.append(r)
+                self._results_panel.add_result(pt, r)
+            else:
+                saved = pt_data.get("results", {})
+                r = {'pixel_coords': pt, 'frame_idx': pt_data.get("frame_idx", 0),
+                     'slant_distance': saved.get("slant_distance", 0),
+                     'geometric_distance': saved.get("geometric_distance", 0),
+                     'fused_distance': saved.get("fused_distance", 0),
+                     'horizontal_distance': saved.get("horizontal_distance", 0),
+                     'height_diff': saved.get("height_diff", 0),
+                     'target_world_coords': tuple(saved.get("world_coords", [0, 0, 0]))}
+                self._results.append(r)
+                self._results_panel.add_result(pt, r)
+        # 恢复 GPS 数据
+        self._restore_project_gps(proj)
+        self._rebuild_results_table()
+        self._viewer.set_points(self._selected_points)
+        self._right_status.setText("当前显示：测距结果")
+        self._update_status()
+        self._tabs.setCurrentWidget(self._results_panel)
+
+    def _open_video_at(self, path: str):
+        cap = cv2.VideoCapture(path)
+        ret, frame = cap.read()
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.release()
+        if not ret: return
+        self._video_path = path
+        self._is_video_mode = True
+        self._video_total_frames = total
+        self._video_frame_idx = 0
+        self._frame_counter = 0
+        self._current_frame = frame.copy()
+        self._viewer.load_image(frame)
+        self._video_controls.setVisible(True)
+        self._video_slider.setRange(0, total - 1)
+        self._video_slider.setValue(0)
+        self._lbl_frame.setText(f"帧: 1/{total}")
+        self._start_video_worker(path)
+
+    def _open_pose_at(self, path: str):
+        if self._pose_panel.load_pose_file(path):
+            self._pose = self._pose_panel.current_pose()
+            self._pose_path = path
+
+    def _restore_project_gps(self, proj: dict):
+        """从工程文件恢复相机 GPS 和标定点 GPS 数据"""
+        from src.utils.gps_utils import GeodeticCoord
+
+        cam_gps = proj.get("camera_gps")
+        if cam_gps:
+            lat, lon, alt = cam_gps["latitude"], cam_gps["longitude"], cam_gps["altitude"]
+            self._gps_cam_lat._input.setText(str(lat))
+            self._gps_cam_lon._input.setText(str(lon))
+            self._gps_cam_alt._input.setText(str(alt))
+            self._camera_gps = GeodeticCoord(latitude=lat, longitude=lon, altitude=alt)
+
+        points_gps = proj.get("points_gps", [])
+        for row, pt_gps in enumerate(points_gps):
+            if pt_gps is None:
+                continue
+            error_data = self._calc_gps_error(row, pt_gps)
+            self._results_panel.set_row_gps(row, pt_gps, error_data)
+            if error_data and row < len(self._results):
+                self._results[row]["ref_dist_gps"] = error_data.get("ref_dist_gps")
+                self._results[row]["ref_dist_mixed"] = error_data.get("ref_dist_mixed")
+                self._results[row]["abs_error"] = error_data.get("abs_error")
+                self._results[row]["rel_error_pct"] = error_data.get("rel_error_pct")
+
+    def _pose_to_dict(self, pose): return {
+        "azimuth_angle": pose.azimuth_angle, "pitch_angle": pose.pitch_angle,
+        "roll_angle": pose.roll_angle, "x_offset": pose.x_offset,
+        "y_offset": pose.y_offset, "azimuth_rate": pose.azimuth_rate,
+        "pitch_rate": pose.pitch_rate, "roll_rate": pose.roll_rate, "height": pose.height}
+
+    def _camera_to_dict(self):
+        if not self._camera: return None
+        return {"fx": self._camera.fx, "fy": self._camera.fy, "cx": self._camera.cx, "cy": self._camera.cy,
+                "width": self._camera.width, "height": self._camera.height,
+                "distortion": self._camera.distortion.tolist(),
+                "extrinsic_translation": self._camera.extrinsic_translation.tolist()}
+
+    def _apply_camera_dict(self, d: dict):
+        from src.ranging.camera_model import CameraParams
+        cp = CameraParams(fx=d["fx"], fy=d["fy"], cx=d["cx"], cy=d["cy"],
+                          width=d["width"], height=d["height"],
+                          distortion=np.array(d.get("distortion", [0]*5), dtype=np.float32),
+                          extrinsic_translation=np.array(d.get("extrinsic_translation", [0, 0, 0]), dtype=np.float32))
+        self._camera_panel.load_from_config(cp)
+        self._camera_panel.params_changed.emit(cp)
+
+    # ═══════════════════════════════════════════════════════════════
+    # 选点 → 测距
+    # ═══════════════════════════════════════════════════════════════
+
+    def _on_point_candidate(self, x: int, y: int):
+        """双击候选点 → 弹窗确认 → 确认后计算距离"""
+        if self._calculator is None:
+            self._status_label.setText("请先加载相机配置"); return
+        if self._get_current_pose() is None:
+            self._status_label.setText("请先加载姿态文件"); return
+        reply = QMessageBox.question(
+            self, "确认选点",
+            f"选取像素 ({x}, {y}) 作为测距目标点？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._on_point_selected(x, y)
+
+    def _on_point_selected(self, x: int, y: int):
+        if self._calculator is None:
+            self._status_label.setText("请先加载相机配置"); return
+        pose = self._get_current_pose()
+        if pose is None:
+            self._status_label.setText("请先加载姿态文件"); return
+        point = (x, y)
+        self._selected_points.append(point)
+        result = self._calculator.calculate_distance(pose, point)
+        result['pixel_coords'] = point
+        result['frame_idx'] = self._video_frame_idx if self._is_video_mode else 0
+        geo = self._calculator.calculate_geometric_projection(pose, point)
+        result['geometric_distance'] = geo
+        fused = self._calculator.fuse_distances([result['slant_distance'], geo])
+        result['fused_distance'] = fused
+        self._results.append(result)
+        self._results_panel.add_result(point, result)
+        self._update_result_card(result, point)
+        self._right_status.setText("当前显示：测距结果")
+        self._tabs.setCurrentWidget(self._results_panel)
+        self._update_status()
+
+    def _update_result_card(self, result: dict, point: tuple):
+        self._lbl_point.setText(f"像素坐标: ({point[0]}, {point[1]})")
+        self._lbl_slant.setText(f"斜距: {result['slant_distance']:.2f} m")
+        self._lbl_horiz.setText(f"水平距离: {result['horizontal_distance']:.2f} m")
+        self._lbl_hdiff.setText(f"高度差: {result['height_diff']:.2f} m")
+        wc = result.get('target_world_coords', (0, 0, 0))
+        self._lbl_world.setText(f"世界坐标: ({wc[0]:.1f}, {wc[1]:.1f}, {wc[2]:.1f})")
+        unc = result.get('uncertainty', 0)
+        self._lbl_uncert.setText(f"不确定度: ±{unc:.2f} m")
+        self._update_error_labels(result)
+
+    def _update_error_labels(self, result: dict):
+        ref_gps = result.get("ref_dist_gps")
+        ref_mix = result.get("ref_dist_mixed")
+        abs_err = result.get("abs_error")
+        rel_err = result.get("rel_error_pct")
+        self._lbl_ref_gps.setText(
+            f"参考(GPS): {ref_gps:.2f} m" if ref_gps is not None else "参考(GPS): —")
+        self._lbl_ref_mixed.setText(
+            f"参考(混合): {ref_mix:.2f} m" if ref_mix is not None else "参考(混合): —")
+        self._lbl_err_abs.setText(
+            f"绝对误差: {abs_err:+.2f} m" if abs_err is not None else "绝对误差: —")
+        self._lbl_err_rel.setText(
+            f"相对误差: {rel_err:+.2f}%" if rel_err is not None else "相对误差: —")
+
+    def _on_points_cleared(self):
+        self._results.clear(); self._results_panel.clear()
+
+    def _on_point_removed(self, idx: int):
+        if 0 <= idx < len(self._selected_points): del self._selected_points[idx]
+        if 0 <= idx < len(self._results): del self._results[idx]
+        self._rebuild_results_table()
+        self._viewer.set_points(self._selected_points)
+        self._update_status()
+
+    def _on_remove_row(self, row: int):
+        if 0 <= row < len(self._selected_points): del self._selected_points[row]
+        if 0 <= row < len(self._results): del self._results[row]
+        self._rebuild_results_table()
+        self._viewer.set_points(self._selected_points)
+        self._update_status()
+
+    def _on_table_row_selected(self, row: int):
+        self._selected_row = row
+        if 0 <= row < len(self._selected_points):
+            self._viewer.highlight_point(row)
+            if row < len(self._results):
+                self._update_result_card(self._results[row], self._selected_points[row])
+        self._load_point_gps_for_row(row)
+
+    def _clear_all(self):
+        self._selected_points.clear(); self._results.clear()
+        self._results_panel.clear(); self._viewer.clear_points()
+        self._selected_row = -1
+        self._clear_point_gps_fields()
+        self._right_status.setText("当前显示：图像预览")
+        self._update_status()
+
+    # ═══════════════════════════════════════════════════════════════
+    # GPS 参考与误差计算
+    # ═══════════════════════════════════════════════════════════════
+
+    def _parse_float(self, le: QLineEdit) -> float | None:
+        try:
+            return float(le.text().strip())
+        except ValueError:
+            return None
+
+    def _on_camera_gps_changed(self):
+        lat = self._parse_float(self._gps_cam_lat._input)
+        lon = self._parse_float(self._gps_cam_lon._input)
+        alt = self._parse_float(self._gps_cam_alt._input)
+        if lat is not None and lon is not None and alt is not None:
+            self._camera_gps = GeodeticCoord(latitude=lat, longitude=lon, altitude=alt)
+        else:
+            self._camera_gps = None
+
+    def _load_point_gps_for_row(self, row: int):
+        """选中行时加载该行的 GPS 数据到输入框"""
+        gps = self._results_panel.get_row_gps(row)
+        if gps:
+            self._gps_pt_lat._input.setText(str(gps.get("latitude", "")))
+            self._gps_pt_lon._input.setText(str(gps.get("longitude", "")))
+            self._gps_pt_alt._input.setText(str(gps.get("altitude", "")))
+        else:
+            self._clear_point_gps_fields()
+
+    def _clear_point_gps_fields(self):
+        self._gps_pt_lat._input.clear()
+        self._gps_pt_lon._input.clear()
+        self._gps_pt_alt._input.clear()
+
+    def _save_point_gps(self):
+        row = self._selected_row
+        if row < 0:
+            self._status_label.setText("请先在结果表格中选择一行"); return
+
+        lat = self._parse_float(self._gps_pt_lat._input)
+        lon = self._parse_float(self._gps_pt_lon._input)
+        alt = self._parse_float(self._gps_pt_alt._input)
+        if lat is None or lon is None or alt is None:
+            self._status_label.setText("请输入完整的选点 GPS (纬度/经度/高度)"); return
+
+        point_gps = {"latitude": lat, "longitude": lon, "altitude": alt}
+        error_data = self._calc_gps_error(row, point_gps)
+        self._results_panel.set_row_gps(row, point_gps, error_data)
+        if row < len(self._results):
+            self._results[row]["ref_dist_gps"] = error_data.get("ref_dist_gps")
+            self._results[row]["ref_dist_mixed"] = error_data.get("ref_dist_mixed")
+            self._results[row]["abs_error"] = error_data.get("abs_error")
+            self._results[row]["rel_error_pct"] = error_data.get("rel_error_pct")
+            self._update_result_card(self._results[row], self._selected_points[row])
+        self._status_label.setText(f"选点 {row + 1} GPS 已保存" + (
+            f" | 绝误: {error_data['abs_error']:+.2f}m" if error_data else ""))
+
+    def _calc_gps_error(self, row: int, point_gps: dict) -> dict | None:
+        """计算 GPS 参考距离与误差；任一 GPS 缺失则返回 None"""
+        if self._camera_gps is None or not self._camera_gps.is_valid():
+            return None
+        if self._pose is None:
+            return None
+        if row >= len(self._results):
+            return None
+
+        pt_coord = GeodeticCoord(**point_gps)
+        ref = calculate_reference_distances(self._camera_gps, pt_coord, self._pose.height)
+
+        result = self._results[row]
+        slant = result.get("slant_distance", 0)
+
+        err_gps = ErrorEvaluator.evaluate(slant, ref["slant_gps"])
+        err_mixed = ErrorEvaluator.evaluate(slant, ref["slant_mixed"])
+
+        return {
+            "ref_dist_gps": ref["slant_gps"],
+            "ref_dist_mixed": ref["slant_mixed"],
+            "abs_error": err_gps.absolute_error,
+            "rel_error_pct": err_gps.relative_error_pct,
+        }
+
+    def _rebuild_results_table(self):
+        rebuilt = []
+        for i, (pt, r) in enumerate(zip(self._selected_points, self._results)):
+            rebuilt.append(self._make_row_data(i + 1, pt, r))
+        self._results_panel.update_results(rebuilt)
+
+    def _make_row_data(self, idx: int, pt: tuple, r: dict) -> dict:
+        wc = r.get('target_world_coords', (0, 0, 0))
+        return {
+            "index": idx, "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "frame_idx": r.get("frame_idx", 0), "pixel_x": pt[0], "pixel_y": pt[1],
+            "slant_distance": r.get("slant_distance", 0),
+            "geometric_distance": r.get("geometric_distance", 0),
+            "fused_distance": r.get("fused_distance", 0),
+            "horizontal_distance": r.get("horizontal_distance", 0),
+            "height_diff": r.get("height_diff", 0),
+            "uncertainty": r.get("uncertainty", 0),
+            "world_x": float(wc[0]), "world_y": float(wc[1]), "world_z": float(wc[2]),
+            "ref_dist_gps": r.get("ref_dist_gps"),
+            "ref_dist_mixed": r.get("ref_dist_mixed"),
+            "abs_error": r.get("abs_error"),
+            "rel_error_pct": r.get("rel_error_pct"),
+        }
+
+    def _get_current_pose(self):
+        if self._is_video_mode and self._pose_panel.pose_count() > 0:
+            return self._pose_panel.pose_at_index(self._video_frame_idx)
+        return self._pose_panel.current_pose()
+
+    def _update_status(self):
+        has_source = bool(self._image_path or self._video_path)
+        has_pose = self._pose is not None
+        n = len(self._results)
+        if not has_source and not has_pose:
+            self._status_label.setText("请打开图片/视频文件，然后加载姿态文件")
+        elif has_source and not has_pose:
+            self._status_label.setText(f"已加载 {Path(self._image_path or self._video_path).name} | 请加载姿态文件")
+        elif not has_source and has_pose:
+            self._status_label.setText(f"已加载姿态 (高度 {self._pose.height:.0f}m) | 请打开图片/视频文件")
+        elif n == 0:
+            self._status_label.setText(f"就绪 — 点击图片上的目标点进行测距")
+        else:
+            parts = [Path(self._image_path or self._video_path).name, f"{n} 个测点"]
+            if self._pose: parts.append(f"高度 {self._pose.height:.0f}m")
+            self._status_label.setText(" | ".join(parts))
+
+    def _on_hover_moved(self, x: int, y: int):
+        if not self._calculator or not self._pose: return
+        try:
+            r = self._calculator.calculate_distance(self._pose, (x, y))
+            self._status_label.setText(
+                f"预览 ({x},{y}): 斜距≈{r['slant_distance']:.1f}m ±{r.get('uncertainty',0):.1f}m")
+        except Exception: pass
+
+    # ═══════════════════════════════════════════════════════════════
+    # 相机变更 (不变)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _on_camera_changed(self, camera_params: CameraParams):
+        self._camera = camera_params
+        self._calculator = DistanceCalculator(camera_params)
+        self._sync_param_labels()
+        if not self._results:
+            self._status_label.setText("相机参数已更新"); return
+        pose = self._get_current_pose()
+        if pose is None: return
+        for i, (pt, old) in enumerate(zip(self._selected_points, self._results)):
+            r = self._calculator.calculate_distance(pose, pt)
+            r['pixel_coords'] = pt; r['frame_idx'] = old.get('frame_idx', 0)
+            geo = self._calculator.calculate_geometric_projection(pose, pt)
+            r['geometric_distance'] = geo
+            r['fused_distance'] = self._calculator.fuse_distances([r['slant_distance'], geo])
+            self._results[i] = r
+        self._rebuild_results_table()
+        self._status_label.setText(f"相机参数已更新 — {len(self._results)} 个结果已重算")
+
+    def _on_pose_changed(self, pose):
+        self._pose = pose; self._update_status()
+
+    # ═══════════════════════════════════════════════════════════════
+    # 视频控制 (不变)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _stop_video_worker(self):
+        if self._video_worker: self._video_worker.stop(); self._video_worker.wait(); self._video_worker = None
+
+    def _start_video_worker(self, path: str):
+        self._stop_video_worker()
+        self._video_worker = VideoWorker(path)
+        self._video_worker.frame_ready.connect(self._on_video_frame)
+        self._video_worker.finished.connect(self._on_video_finished)
+        self._video_worker.error.connect(lambda e: QMessageBox.warning(self, "视频错误", e))
+        self._video_worker.pause()
+        self._video_worker.start()
+
+    def _on_video_frame(self, frame, idx: int):
+        self._video_frame_idx = idx; self._current_frame = frame.copy(); self._frame_counter += 1
+        self._lbl_frame.setText(f"帧: {idx + 1}/{self._video_total_frames}")
+        self._video_slider.blockSignals(True); self._video_slider.setValue(idx); self._video_slider.blockSignals(False)
+        if self._frame_counter % 3 == 0:
+            self._viewer.load_image(frame); self._viewer.set_points(self._selected_points)
+
+    def _toggle_video_play(self):
+        if self._video_worker is None: return
+        paused = self._video_worker.toggle_pause()
+        if paused: self._btn_play.setText("播放"); self._show_frame_at(self._video_frame_idx)
+        else: self._btn_play.setText("暂停"); self._frame_counter = 0
+
+    def _seek_video(self, frame_idx: int):
+        self._video_frame_idx = frame_idx
+        self._lbl_frame.setText(f"帧: {frame_idx + 1}/{self._video_total_frames}")
+        if self._video_worker: self._video_worker.seek(frame_idx)
+        self._show_frame_at(frame_idx)
+
+    def _show_frame_at(self, idx: int):
+        if not self._video_path: return
+        cap = cv2.VideoCapture(self._video_path)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, frame = cap.read()
+        if ret: self._current_frame = frame.copy(); self._viewer.load_image(frame); self._viewer.set_points(self._selected_points)
+        cap.release()
+
+    def _on_video_finished(self): self._btn_play.setText("播放")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        h = self._content_splitter.height()
+        if h > 0:
+            self._content_splitter.setSizes([int(h * 0.75), int(h * 0.25)])
+
+    def closeEvent(self, event):
+        self._stop_video_worker(); super().closeEvent(event)
