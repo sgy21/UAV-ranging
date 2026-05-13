@@ -2,16 +2,20 @@ from dataclasses import dataclass
 
 @dataclass
 class DronePose:
-    """无人机姿态数据结构"""
-    azimuth_angle: float  # 方位角度（°）
-    pitch_angle: float    # 俯仰角度（°）
-    roll_angle: float     # 滚转角度（°）
+    """吊舱云台角度 + 无人机高度
+
+    角度为吊舱/云台相对于无人机机体的姿态角（非无人机自身姿态）。
+    测距时假设无人机保持水平: R_world_drone = I。
+    """
+    azimuth_angle: float  # 吊舱方位角（°），绕机体 Z 轴，0=前，正=右偏
+    pitch_angle: float    # 吊舱俯仰角（°），绕机体 X 轴，0=水平，正=抬头，负=低头
+    roll_angle: float     # 吊舱滚转角（°），绕机体 Y 轴，0=水平，正=右倾
     x_offset: float       # X轴脱靶量（像素）
     y_offset: float       # Y轴脱靶量（像素）
     azimuth_rate: float   # 方位角速率（°/s）
     pitch_rate: float     # 俯仰角速率（°/s）
     roll_rate: float      # 滚转角速率（°/s）
-    height: float         # 无人机高度（m）
+    height: float         # 无人机离地高度 AGL (m)
 
     @classmethod
     def from_dict(cls, data: dict):

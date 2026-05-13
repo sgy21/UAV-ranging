@@ -1,18 +1,24 @@
-"""无人机测距计算器
+"""吊舱单目测距计算器
 
 坐标系定义 (右手系, ENU):
   X — 东 (右)
   Y — 北 (前)
   Z — 天 (上)
-  相机位于 (0, 0, h), h = 无人机离地高度 (AGL)
+  相机位于 (0, 0, agl), agl = 海拔高度 - 地面高程
   地面平面 Z = 0 即实际地面
 
-角度定义:
-  azimuth  — 绕 Z 轴, 0=北, 正=东偏 (顺时针)
-  pitch    — 绕 Y 轴, 0=水平, 正=抬头
-  roll     — 绕 X 轴, 0=水平, 正=右倾
+姿态假设:
+  假设无人机飞行时保持水平: R_world_drone = I
+  输入的 az/pitch/roll 为吊舱云台相对于机体的姿态角 (R_gimbal)
+  叠加固定坐标轴对齐外参 (R_mount) 后得到相机→世界旋转:
+    R_world_camera = R_gimbal(az, pitch, roll) @ R_mount
 
-旋转顺序 (ZYX 内旋): Rz(azimuth) @ Ry(pitch) @ Rx(roll)
+角度定义:
+  azimuth  — 绕机体 Z 轴, 0=前, 正=右偏
+  pitch    — 绕机体 X 轴, 0=水平, 负=低头(下看)
+  roll     — 绕机体 Y 轴, 0=水平, 正=右倾
+
+旋转顺序 (ZXY 内旋): Rz(azimuth) @ Rx(pitch) @ Ry(roll)
 """
 
 from src.pose.pose_model import DronePose
@@ -25,10 +31,11 @@ from scipy.spatial.transform import Rotation
 
 
 class DistanceCalculator:
-    """基于无人机姿态和相机参数的测距计算器"""
+    """基于吊舱云台角度和相机参数的测距计算器（假设无人机水平）"""
 
-    def __init__(self, camera_params: CameraParams):
+    def __init__(self, camera_params: CameraParams, ground_elevation: float = 0.0):
         self.camera_params = camera_params
+        self.ground_elevation = ground_elevation
         self.kalman_filter = KalmanFilter()
         self.prev_frame = None
         self.prev_pose = None
@@ -39,6 +46,10 @@ class DistanceCalculator:
             [0, 0, 1]
         ], dtype=np.float32)
 
+    def _agl(self, pose: DronePose) -> float:
+        """海拔高度 → 离地高度 (AGL)"""
+        return pose.height - self.ground_elevation
+
     # ── 内部工具 ──────────────────────────────────────────
 
     def _undistort_point(self, point: tuple[int, int]) -> tuple[float, float]:
@@ -47,13 +58,13 @@ class DistanceCalculator:
         return float(u[0][0][0]), float(u[0][0][1])
 
     def _build_world_rotation(self, pose: DronePose) -> np.ndarray:
-        """ZYX 内旋: 先绕 Z(azimuth) → Y'(pitch) → X''(roll), 再叠加外参"""
-        R_drone = Rotation.from_euler(
-            'ZYX',
+        """R_world_camera = R_gimbal @ R_mount (假设 R_world_drone = I)"""
+        R_gimbal = Rotation.from_euler(
+            'ZXY',
             [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle],
             degrees=True,
         ).as_matrix()
-        return R_drone @ self.camera_params.extrinsic_rotation
+        return R_gimbal @ self.camera_params.extrinsic_rotation
 
     def _world_ray(self, pose: DronePose, u: float, v: float) -> tuple[np.ndarray, float, bool]:
         """世界坐标系射线-地平面求交。返回 (world_vec, t, valid)。valid=False 表示无地面交点。"""
@@ -63,7 +74,7 @@ class DistanceCalculator:
         world_vec = R @ np.array([x_cam, y_cam, 1.0])
         if world_vec[2] >= -1e-6:
             return world_vec, -1.0, False
-        t = pose.height / (-world_vec[2])
+        t = self._agl(pose) / (-world_vec[2])
         return world_vec, t, True
 
     def _estimate_uncertainty(self, pose: DronePose, u: float, v: float) -> float:
@@ -78,7 +89,7 @@ class DistanceCalculator:
             if d is not None:
                 ds.append(abs(d - d_ref))
         sigma_pixel = float(np.mean(ds)) if ds else 0.0
-        sigma_height = d_ref / pose.height * 1.0
+        sigma_height = d_ref / self._agl(pose) * 1.0
         return float(np.sqrt(sigma_pixel ** 2 + sigma_height ** 2))
 
     def compute_slant_range(self, pose: DronePose, u: float, v: float) -> float | None:
@@ -96,7 +107,7 @@ class DistanceCalculator:
         world_vec, t, valid = self._world_ray(pose, u, v)
         if not valid:
             return {"valid": False, "slant_distance": -1.0, "horizontal_distance": -1.0,
-                    "height_diff": round(pose.height, 2),
+                    "height_diff": round(self._agl(pose), 2),
                     "target_world_coords": (0.0, 0.0, 0.0), "uncertainty": 0.0}
 
         tw = t * world_vec
@@ -108,8 +119,8 @@ class DistanceCalculator:
             "valid": True,
             "slant_distance": round(sd, 2),
             "horizontal_distance": round(hd, 2),
-            "height_diff": round(pose.height, 2),
-            "target_world_coords": (round(tw[0], 2), round(tw[1], 2), round(-pose.height, 2)),
+            "height_diff": round(self._agl(pose), 2),
+            "target_world_coords": (round(tw[0], 2), round(tw[1], 2), round(-self._agl(pose), 2)),
             "uncertainty": round(uncertainty, 2),
         }
 
@@ -143,7 +154,7 @@ class DistanceCalculator:
         
         # 计算无人机速度 v
         # 使用姿态角变化率来估计速度
-        h = current_pose.height
+        h = self._agl(current_pose)
         
         # 计算姿态角的变化（弧度）
         delta_azimuth = np.radians(current_pose.azimuth_angle - self.prev_pose.azimuth_angle)
@@ -247,16 +258,14 @@ class DistanceCalculator:
         cy = self.camera_params.cy
         K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=np.float32)
         
-        # 计算相机姿态序列（含外参）
+        # 计算相机姿态序列（含外参），假设无人机水平
         camera_poses = []  # 存储4x4变换矩阵
         for pose in recent_poses:
-            rotation = Rotation.from_euler('ZYX', [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle], degrees=True)
-            R_world_drone = rotation.as_matrix()
-            # 叠加外参：R_world_camera = R_world_drone @ R_drone_camera
-            R_mat = R_world_drone @ self.camera_params.extrinsic_rotation
-            # 平移：相机位置 = 无人机位置 + 旋转后的外参偏移
-            t = np.array([pose.x_offset, pose.y_offset, pose.height])
-            t = t + R_world_drone @ self.camera_params.extrinsic_translation
+            R_gimbal = Rotation.from_euler('ZXY', [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle], degrees=True)
+            # 假设 R_world_drone = I, R_world_camera = R_gimbal @ R_mount
+            R_mat = R_gimbal.as_matrix() @ self.camera_params.extrinsic_rotation
+            t = np.array([pose.x_offset, pose.y_offset, self._agl(pose)])
+            t = t + R_gimbal.as_matrix() @ self.camera_params.extrinsic_translation
 
             T = np.eye(4)
             T[:3, :3] = R_mat
@@ -355,7 +364,7 @@ class DistanceCalculator:
                 distance = np.median(distances)
         
         # 7. 验证距离合理性
-        avg_height = np.mean([pose.height for pose in recent_poses])
+        avg_height = np.mean([self._agl(pose) for pose in recent_poses])
         if distance < 0.1 or distance > avg_height * 10:  # 距离不合理时返回默认值
             # 基于相机高度和选点位置的备用估计
             frame_height, frame_width = frames[-1].shape[:2]

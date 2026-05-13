@@ -1,0 +1,241 @@
+"""多帧最小二乘三角化 + 批量精化
+
+用于视频模式下，利用跟踪到的多帧像素坐标和对应相机姿态，
+通过 DLT + SVD 恢复目标的 3D 世界坐标，不依赖地面平面假设。
+
+姿态假设: R_world_drone = I, 输入角度为吊舱云台姿态。
+"""
+import numpy as np
+import cv2
+from scipy.spatial.transform import Rotation
+from typing import Optional, List, Tuple
+from src.pose.pose_model import DronePose
+from src.ranging.camera_model import CameraParams
+
+
+class MultiViewTriangulator:
+    """多帧最小二乘三角化器（假设无人机水平）"""
+
+    def __init__(self, camera_params: CameraParams, ground_elevation: float = 0.0):
+        self.camera_params = camera_params
+        self.ground_elevation = ground_elevation
+        self.K = camera_params.camera_matrix
+
+    def _agl(self, pose: DronePose) -> float:
+        return pose.height - self.ground_elevation
+
+    def build_projection_matrix(self, pose: DronePose) -> np.ndarray:
+        """构建世界→像素投影矩阵 P = K · [R_world_cam | t_world_cam] (3×4)"""
+        R_gimbal = Rotation.from_euler(
+            'ZXY',
+            [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle],
+            degrees=True,
+        ).as_matrix()
+        R = R_gimbal @ self.camera_params.extrinsic_rotation
+        t_body = np.array([pose.x_offset, pose.y_offset, self._agl(pose)])
+        t = t_body + R_gimbal @ self.camera_params.extrinsic_translation
+        P = np.eye(4, dtype=np.float64)
+        P[:3, :3] = R
+        P[:3, 3] = t
+        return (self.K @ P[:3, :]).astype(np.float64)
+
+    def _undistort(self, u: float, v: float) -> Tuple[float, float]:
+        pts = np.array([[[u, v]]], dtype=np.float32)
+        cu = cv2.undistortPoints(pts, self.K, self.camera_params.distortion, P=self.K)
+        return float(cu[0, 0, 0]), float(cu[0, 0, 1])
+
+    def solve(self, frames: List[dict]) -> Optional[dict]:
+        """多帧最小二乘三角化。
+
+        Args:
+            frames: [{"pixel": (u,v), "pose": DronePose, "frame_idx": int}, ...]
+
+        Returns:
+            dict with world_coords, slant_distance, horizontal_distance,
+                 reprojection_error, baseline, num_frames, or None if failed
+        """
+        if len(frames) < 2:
+            return None
+
+        # 计算最大基线
+        positions = []
+        for f in frames:
+            p = f["pose"]
+            t_body = np.array([p.x_offset, p.y_offset, self._agl(p)])
+            positions.append(t_body)
+        positions = np.array(positions)
+        max_dist = np.max(np.linalg.norm(positions - positions[0], axis=1))
+
+        # 构建 DLT 矩阵
+        n = len(frames)
+        A = np.zeros((2 * n, 4), dtype=np.float64)
+
+        for i, f in enumerate(frames):
+            u, v = self._undistort(*f["pixel"])
+            P = self.build_projection_matrix(f["pose"])
+            A[2 * i]     = u * P[2] - P[0]
+            A[2 * i + 1] = v * P[2] - P[1]
+
+        # SVD 求解
+        _, _, Vt = np.linalg.svd(A)
+        X = Vt[-1]
+        X = X / X[3]
+
+        X_world = X[:3]
+
+        # 计算重投影误差
+        errors = []
+        for i, f in enumerate(frames):
+            u_gt, v_gt = f["pixel"]
+            P = self.build_projection_matrix(f["pose"])
+            proj = P @ X
+            if abs(proj[2]) < 1e-10:
+                continue
+            u_proj = proj[0] / proj[2]
+            v_proj = proj[1] / proj[2]
+            errors.append(np.sqrt((u_proj - u_gt)**2 + (v_proj - v_gt)**2))
+
+        reproj_err = float(np.mean(errors)) if errors else 999.0
+
+        # 从首帧相机位置计算距离
+        cam_t = positions[0]
+        slant = float(np.linalg.norm(X_world - cam_t))
+        horiz = float(np.linalg.norm(X_world[:2] - cam_t[:2]))
+
+        return {
+            "world_coords": X_world,
+            "slant_distance": round(slant, 2),
+            "horizontal_distance": round(horiz, 2),
+            "height_diff": round(abs(X_world[2]), 2),
+            "reprojection_error": round(reproj_err, 2),
+            "baseline": round(max_dist, 2),
+            "num_frames": n,
+        }
+
+    def refine(self, frames: List[dict], initial_X: Optional[np.ndarray] = None,
+               max_iter: int = 20, outlier_thresh: float = 3.0) -> Optional[dict]:
+        """Levenberg-Marquardt 批量精化：最小化重投影误差。
+
+        Args:
+            frames: 同 solve()
+            initial_X: 初始 3D 坐标，None 则用 solve() 结果
+            max_iter: 最大迭代次数
+            outlier_thresh: 异常帧剔除阈值（重投影误差的 sigma 倍数）
+
+        Returns:
+            同 solve()，但经过非线性优化 + 异常帧剔除
+        """
+        if len(frames) < 4:
+            return self.solve(frames)
+
+        # 初始估计
+        if initial_X is None:
+            result = self.solve(frames)
+            if result is None:
+                return None
+            X = result["world_coords"].copy()
+        else:
+            X = initial_X.copy().astype(np.float64)
+
+        # 预计算所有投影矩阵和观测
+        Ps = [self.build_projection_matrix(f["pose"]) for f in frames]
+        obs = [self._undistort(*f["pixel"]) for f in frames]
+
+        lam = 1e-2
+        for _ in range(max_iter):
+            J = np.zeros((2 * len(frames), 3), dtype=np.float64)
+            r = np.zeros(2 * len(frames), dtype=np.float64)
+            Xh = np.append(X, 1.0)
+
+            for i, P in enumerate(Ps):
+                proj = P @ Xh
+                if abs(proj[2]) < 1e-10:
+                    continue
+                inv_z = 1.0 / proj[2]
+                u_proj = proj[0] * inv_z
+                v_proj = proj[1] * inv_z
+
+                r[2*i]     = u_proj - obs[i][0]
+                r[2*i + 1] = v_proj - obs[i][1]
+
+                J[2*i, 0]     = (P[0, 0] - u_proj * P[2, 0]) * inv_z
+                J[2*i, 1]     = (P[0, 1] - u_proj * P[2, 1]) * inv_z
+                J[2*i, 2]     = (P[0, 2] - u_proj * P[2, 2]) * inv_z
+                J[2*i+1, 0]   = (P[1, 0] - v_proj * P[2, 0]) * inv_z
+                J[2*i+1, 1]   = (P[1, 1] - v_proj * P[2, 1]) * inv_z
+                J[2*i+1, 2]   = (P[1, 2] - v_proj * P[2, 2]) * inv_z
+
+            H = J.T @ J + lam * np.eye(3)
+            g = J.T @ r
+            try:
+                delta = np.linalg.solve(H, g)
+            except np.linalg.LinAlgError:
+                break
+
+            X_new = X - delta
+            if np.linalg.norm(delta) < 1e-6:
+                X = X_new
+                break
+
+            # 评估新残差
+            Xh_new = np.append(X_new, 1.0)
+            r_new = np.zeros(2 * len(frames))
+            for i, P in enumerate(Ps):
+                proj = P @ Xh_new
+                if abs(proj[2]) < 1e-10:
+                    continue
+                inv_z = 1.0 / proj[2]
+                r_new[2*i]     = proj[0] * inv_z - obs[i][0]
+                r_new[2*i+1]   = proj[1] * inv_z - obs[i][1]
+
+            if np.sum(r_new**2) < np.sum(r**2):
+                X = X_new
+                lam *= 0.5
+            else:
+                lam *= 2.0
+
+        # 剔除异常帧后重算
+        Xh_final = np.append(X, 1.0)
+        per_frame_err = []
+        for i, P in enumerate(Ps):
+            proj = P @ Xh_final
+            if abs(proj[2]) < 1e-10:
+                per_frame_err.append(999.0)
+                continue
+            u_p = proj[0] / proj[2]
+            v_p = proj[1] / proj[2]
+            per_frame_err.append(np.sqrt((u_p - obs[i][0])**2 + (v_p - obs[i][1])**2))
+
+        err_arr = np.array(per_frame_err)
+        err_mean = np.mean(err_arr)
+        err_std = np.std(err_arr)
+        inlier_mask = err_arr < err_mean + outlier_thresh * err_std
+
+        # 仅用 inlier 帧重做一次 solve
+        inlier_frames = [frames[i] for i in range(len(frames)) if inlier_mask[i]]
+        if len(inlier_frames) >= 2 and len(inlier_frames) < len(frames):
+            refined = self.solve(inlier_frames)
+            if refined:
+                refined["num_frames"] = len(inlier_frames)
+                refined["outliers_removed"] = len(frames) - len(inlier_frames)
+                return refined
+
+        # 返回优化后的结果
+        p0 = frames[0]["pose"]
+        cam_t0 = np.array([p0.x_offset, p0.y_offset, self._agl(p0)])
+        slant = float(np.linalg.norm(X - cam_t0))
+        horiz = float(np.linalg.norm(X[:2] - cam_t0[:2]))
+
+        all_pos = np.array([[f["pose"].x_offset, f["pose"].y_offset, self._agl(f["pose"])]
+                            for f in frames])
+        baseline = float(np.max(np.linalg.norm(all_pos - cam_t0, axis=1)))
+
+        return {
+            "world_coords": X,
+            "slant_distance": round(slant, 2),
+            "horizontal_distance": round(horiz, 2),
+            "height_diff": round(abs(X[2]), 2),
+            "reprojection_error": round(err_mean, 2),
+            "baseline": round(baseline, 2),
+            "num_frames": len(frames),
+        }

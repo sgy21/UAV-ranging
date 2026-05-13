@@ -22,6 +22,9 @@ from src.gui.results_panel import ResultsPanel
 from src.gui.camera_panel import CameraPanel
 from src.gui.pose_panel import PosePanel
 from src.gui.video_worker import VideoWorker
+from src.gui.distance_chart import DistanceChart
+from src.tracking import PointTracker
+from src.ranging.triangulator import MultiViewTriangulator
 
 LEFT_WIDTH = 280
 
@@ -32,7 +35,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("无人机选点测距系统")
         self.resize(1400, 850)
 
-        self._camera: CameraParams | None = None
+        self._base_camera: CameraParams | None = None
+        self._active_camera: CameraParams | None = None
         self._calculator: DistanceCalculator | None = None
         self._pose: DronePose | None = None
         self._results: list[dict] = []
@@ -47,6 +51,13 @@ class MainWindow(QMainWindow):
         self._current_frame: np.ndarray | None = None
         self._is_video_mode: bool = False
         self._frame_counter: int = 0
+
+        # 视频跟踪
+        self._trackers: list[PointTracker] = []
+        self._tracking_active: bool = False
+        self._triangulator: MultiViewTriangulator | None = None
+        self._tracking_frames: list[dict] = []
+        self._ground_elevation: float = 0.0  # 累积用于三角化校验
 
         self._camera_gps: GeodeticCoord | None = None
         self._selected_row: int = -1
@@ -132,6 +143,8 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._results_panel, "测距结果")
         self._tabs.addTab(self._camera_panel, "相机参数")
         self._tabs.addTab(self._pose_panel, "姿态数据")
+        self._chart = DistanceChart()
+        self._tabs.addTab(self._chart, "距离曲线")
 
         tab_wrapper = QScrollArea()
         tab_wrapper.setWidgetResizable(True)
@@ -172,6 +185,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._card_params())
         layout.addWidget(self._card_gps_ref())
         layout.addWidget(self._card_results())
+        layout.addWidget(self._card_tracking())
         layout.addWidget(self._card_preview())
         layout.addStretch()
 
@@ -217,6 +231,12 @@ class MainWindow(QMainWindow):
         self._lbl_fy = QLabel("fy: 1200.0"); layout.addWidget(self._lbl_fy)
         self._lbl_cx = QLabel("cx: 960.0"); layout.addWidget(self._lbl_cx)
         self._lbl_cy = QLabel("cy: 540.0"); layout.addWidget(self._lbl_cy)
+
+        layout.addWidget(QLabel(""))
+        self._input_ground_elev = self._make_gps_input("地面高程:", " m")
+        self._input_ground_elev._input.setText("0.0")
+        self._input_ground_elev._input.textChanged.connect(self._on_ground_elevation_changed)
+        layout.addWidget(self._input_ground_elev)
 
         layout.addWidget(QLabel(""))
         hint = QLabel("完整参数编辑 → 右侧「相机参数」标签页")
@@ -307,6 +327,23 @@ class MainWindow(QMainWindow):
             layout.addWidget(w)
         return card
 
+    def _card_tracking(self) -> QFrame:
+        layout, card = self._make_card("视频跟踪")
+        self._btn_start_track = QPushButton("开始跟踪")
+        self._btn_start_track.setProperty("btn", "primary")
+        self._btn_start_track.clicked.connect(self._on_start_tracking)
+        self._btn_start_track.setEnabled(False)
+        self._btn_stop_track = QPushButton("停止跟踪")
+        self._btn_stop_track.setProperty("btn", "secondary")
+        self._btn_stop_track.clicked.connect(self._on_stop_tracking)
+        self._btn_stop_track.setEnabled(False)
+        self._lbl_track_status = QLabel("未启动")
+        self._lbl_track_status.setStyleSheet("font-size: 12px; color: #888;")
+        layout.addWidget(self._btn_start_track)
+        layout.addWidget(self._btn_stop_track)
+        layout.addWidget(self._lbl_track_status)
+        return card
+
     def _card_preview(self) -> QFrame:
         layout, card = self._make_card("辅助预览")
         hint = QLabel("加载后将显示预览缩略图")
@@ -382,20 +419,33 @@ class MainWindow(QMainWindow):
 
     def _load_default_config(self):
         try:
-            self._camera = CameraParams.from_yaml("config/camera.yaml")
-            self._calculator = DistanceCalculator(self._camera)
-            self._camera_panel.load_from_config(self._camera)
-            self._sync_param_labels()
+            self._base_camera = CameraParams.from_yaml("config/camera.yaml")
+            self._camera_panel.load_from_config(self._base_camera)
+            self._sync_camera_to_image()
             self._status_label.setText("相机配置已加载 | 请打开图片/视频文件，然后加载姿态文件")
         except Exception as e:
             self._status_label.setText(f"配置加载失败: {e}")
 
     def _sync_param_labels(self):
-        if self._camera:
-            self._lbl_fx.setText(f"fx: {self._camera.fx:.1f}")
-            self._lbl_fy.setText(f"fy: {self._camera.fy:.1f}")
-            self._lbl_cx.setText(f"cx: {self._camera.cx:.1f}")
-            self._lbl_cy.setText(f"cy: {self._camera.cy:.1f}")
+        if self._active_camera:
+            self._lbl_fx.setText(f"fx: {self._active_camera.fx:.1f}")
+            self._lbl_fy.setText(f"fy: {self._active_camera.fy:.1f}")
+            self._lbl_cx.setText(f"cx: {self._active_camera.cx:.1f}")
+            self._lbl_cy.setText(f"cy: {self._active_camera.cy:.1f}")
+
+    def _sync_camera_to_image(self):
+        """根据实际图像分辨率缩放内参，重建 calculator 和 triangulator"""
+        if self._base_camera is None:
+            return
+        shape = self._viewer.image_shape
+        if shape is not None:
+            self._active_camera = self._base_camera.scale_to(*shape)
+        else:
+            self._active_camera = self._base_camera
+        self._calculator = DistanceCalculator(self._active_camera, self._ground_elevation)
+        if self._triangulator is not None:
+            self._triangulator = MultiViewTriangulator(self._active_camera, self._ground_elevation)
+        self._sync_param_labels()
 
     # ═══════════════════════════════════════════════════════════════
     # 文件操作 (不变)
@@ -417,6 +467,7 @@ class MainWindow(QMainWindow):
         self._clear_all()
         self._current_frame = img.copy()
         self._viewer.load_image(img)
+        self._sync_camera_to_image()
         self._right_status.setText("当前显示：图像预览")
         self._update_status()
         self._tabs.setCurrentWidget(self._results_panel)
@@ -443,11 +494,13 @@ class MainWindow(QMainWindow):
         self._clear_all()
         self._current_frame = frame.copy()
         self._viewer.load_image(frame)
+        self._sync_camera_to_image()
         self._video_controls.setVisible(True)
         self._video_slider.setRange(0, total - 1)
         self._video_slider.setValue(0)
         self._lbl_frame.setText(f"帧: 1/{total}")
         self._btn_play.setText("播放")
+        self._btn_start_track.setEnabled(False)
         self._start_video_worker(path)
         self._right_status.setText(f"当前显示：视频 — {Path(path).name}")
         self._update_status()
@@ -479,13 +532,26 @@ class MainWindow(QMainWindow):
         if not self._results:
             QMessageBox.information(self, "提示", "没有可保存的测距结果")
             return
-        path, _ = QFileDialog.getSaveFileName(self, "保存工程", "output/project.json", "JSON (*.json)")
-        if not path: return
+        json_path, _ = QFileDialog.getSaveFileName(self, "保存工程", "output/project.json", "JSON (*.json)")
+        if not json_path: return
+
+        json_file = Path(json_path)
+        img_path = json_file.with_suffix(".png")
+
+        # 保存标注图片
+        try:
+            annotated = self._viewer.render_annotated()
+            cv2.imwrite(str(img_path), annotated)
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"保存标注图片失败: {e}")
+            return
+
         project = {
-            "version": "1.0", "saved_at": datetime.now().isoformat(),
+            "version": "1.1", "saved_at": datetime.now().isoformat(),
             "source": {
                 "type": "video" if self._is_video_mode else "image",
                 "path": self._image_path or self._video_path,
+                "annotated": str(img_path),
             },
             "pose": {"path": self._pose_path, "snapshot": self._pose_to_dict(self._pose) if self._pose else None},
             "camera": self._camera_to_dict(),
@@ -512,9 +578,9 @@ class MainWindow(QMainWindow):
             ],
         }
         try:
-            with open(path, 'w', encoding='utf-8') as f:
+            with open(json_path, 'w', encoding='utf-8') as f:
                 json.dump(project, f, ensure_ascii=False, indent=2)
-            self._status_label.setText(f"工程已保存: {path}")
+            self._status_label.setText(f"工程已保存: {json_file.name} + {img_path.name}")
         except Exception as e:
             QMessageBox.warning(self, "错误", f"保存失败: {e}")
 
@@ -529,28 +595,39 @@ class MainWindow(QMainWindow):
             return
         src = proj.get("source", {})
         src_path = src.get("path", "")
-        if not src_path or not Path(src_path).exists():
-            QMessageBox.warning(self, "警告", f"源文件不存在: {src_path}\n请手动打开后重新加载工程")
+        annotated_path = src.get("annotated", "")
+
+        # 优先用原始图片，不存在则回退到标注图
+        loaded = False
+        if src_path and Path(src_path).exists():
+            img = cv2.imread(src_path)
+            if img is not None:
+                loaded = True
+        if not loaded and annotated_path and Path(annotated_path).exists():
+            img = cv2.imread(annotated_path)
+            if img is not None:
+                loaded = True
+                src_path = annotated_path
+        if not loaded:
+            QMessageBox.warning(self, "警告",
+                f"源文件不存在: {src_path}\n标注图也不存在: {annotated_path}\n请手动打开图片后重新加载工程")
             return
         if src.get("type") == "video":
             self._open_video_at(src_path)
         else:
-            img = cv2.imread(src_path)
-            if img is None:
-                QMessageBox.warning(self, "错误", f"无法加载: {src_path}")
-                return
             self._image_path = src_path
             self._is_video_mode = False
             self._video_controls.setVisible(False)
             self._clear_all()
             self._current_frame = img.copy()
             self._viewer.load_image(img)
+            self._sync_camera_to_image()
         pose_data = proj.get("pose", {})
         pose_path = pose_data.get("path", "")
         if pose_path and Path(pose_path).exists():
             self._open_pose_at(pose_path)
         cam_data = proj.get("camera")
-        if cam_data and self._camera:
+        if cam_data and self._base_camera:
             self._apply_camera_dict(cam_data)
         points = proj.get("points", [])
         self._selected_points.clear(); self._results.clear(); self._results_panel.clear()
@@ -599,6 +676,7 @@ class MainWindow(QMainWindow):
         self._frame_counter = 0
         self._current_frame = frame.copy()
         self._viewer.load_image(frame)
+        self._sync_camera_to_image()
         self._video_controls.setVisible(True)
         self._video_slider.setRange(0, total - 1)
         self._video_slider.setValue(0)
@@ -641,12 +719,12 @@ class MainWindow(QMainWindow):
         "pitch_rate": pose.pitch_rate, "roll_rate": pose.roll_rate, "height": pose.height}
 
     def _camera_to_dict(self):
-        if not self._camera: return None
-        return {"fx": self._camera.fx, "fy": self._camera.fy, "cx": self._camera.cx, "cy": self._camera.cy,
-                "width": self._camera.width, "height": self._camera.height,
-                "distortion": self._camera.distortion.tolist(),
-                "extrinsic_rotation": self._camera.extrinsic_rotation.tolist(),
-                "extrinsic_translation": self._camera.extrinsic_translation.tolist()}
+        if not self._base_camera: return None
+        return {"fx": self._base_camera.fx, "fy": self._base_camera.fy, "cx": self._base_camera.cx, "cy": self._base_camera.cy,
+                "width": self._base_camera.width, "height": self._base_camera.height,
+                "distortion": self._base_camera.distortion.tolist(),
+                "extrinsic_rotation": self._base_camera.extrinsic_rotation.tolist(),
+                "extrinsic_translation": self._base_camera.extrinsic_translation.tolist()}
 
     def _apply_camera_dict(self, d: dict):
         from src.ranging.camera_model import CameraParams
@@ -690,12 +768,19 @@ class MainWindow(QMainWindow):
         result['frame_idx'] = self._video_frame_idx if self._is_video_mode else 0
         result['geometric_distance'] = result['horizontal_distance']
         result['fused_distance'] = result['slant_distance']
+        result['method'] = "地平面"
         self._results.append(result)
         self._results_panel.add_result(point, result)
         self._update_result_card(result, point)
         self._right_status.setText("当前显示：测距结果")
         self._tabs.setCurrentWidget(self._results_panel)
         self._update_status()
+
+        # 视频模式：初始化跟踪器
+        if self._is_video_mode and self._current_frame is not None:
+            self._add_tracker(point, result['slant_distance'])
+        elif self._is_video_mode:
+            self._btn_start_track.setEnabled(True)
 
     def _update_result_card(self, result: dict, point: tuple):
         self._lbl_point.setText(f"像素坐标: ({point[0]}, {point[1]})")
@@ -757,6 +842,15 @@ class MainWindow(QMainWindow):
     def _clear_all(self):
         self._selected_points.clear(); self._results.clear()
         self._results_panel.clear(); self._viewer.clear_points()
+        self._viewer.clear_tracked_positions()
+        self._trackers.clear()
+        self._tracking_frames.clear()
+        self._tracking_active = False
+        self._chart.clear()
+        self._btn_start_track.setEnabled(False)
+        self._btn_stop_track.setEnabled(False)
+        self._lbl_track_status.setText("未启动")
+        self._lbl_track_status.setStyleSheet("font-size: 12px; color: #888;")
         self._selected_row = -1
         self._clear_point_gps_fields()
         self._right_status.setText("当前显示：图像预览")
@@ -882,12 +976,21 @@ class MainWindow(QMainWindow):
         elif has_source and not has_pose:
             self._status_label.setText(f"已加载 {Path(self._image_path or self._video_path).name} | 请加载姿态文件")
         elif not has_source and has_pose:
-            self._status_label.setText(f"已加载姿态 (高度 {self._pose.height:.0f}m) | 请打开图片/视频文件")
+            agl = self._pose.height - self._ground_elevation
+            if self._ground_elevation > 0:
+                self._status_label.setText(f"已加载姿态 (海拔 {self._pose.height:.0f}m, AGL≈{agl:.0f}m) | 请打开图片/视频文件")
+            else:
+                self._status_label.setText(f"已加载姿态 (高度 {self._pose.height:.0f}m) | 请打开图片/视频文件")
         elif n == 0:
             self._status_label.setText(f"就绪 — 点击图片上的目标点进行测距")
         else:
             parts = [Path(self._image_path or self._video_path).name, f"{n} 个测点"]
-            if self._pose: parts.append(f"高度 {self._pose.height:.0f}m")
+            if self._pose:
+                agl = self._pose.height - self._ground_elevation
+                if self._ground_elevation > 0:
+                    parts.append(f"海拔 {self._pose.height:.0f}m AGL≈{agl:.0f}m")
+                else:
+                    parts.append(f"高度 {self._pose.height:.0f}m")
             self._status_label.setText(" | ".join(parts))
 
     def _on_hover_moved(self, x: int, y: int):
@@ -904,9 +1007,8 @@ class MainWindow(QMainWindow):
     # ═══════════════════════════════════════════════════════════════
 
     def _on_camera_changed(self, camera_params: CameraParams):
-        self._camera = camera_params
-        self._calculator = DistanceCalculator(camera_params)
-        self._sync_param_labels()
+        self._base_camera = camera_params
+        self._sync_camera_to_image()
         if not self._results:
             self._status_label.setText("相机参数已更新"); return
         pose = self._get_current_pose()
@@ -923,9 +1025,171 @@ class MainWindow(QMainWindow):
     def _on_pose_changed(self, pose):
         self._pose = pose; self._update_status()
 
+    def _on_ground_elevation_changed(self):
+        try:
+            self._ground_elevation = float(self._input_ground_elev._input.text())
+        except ValueError:
+            self._ground_elevation = 0.0
+        if self._calculator:
+            self._calculator.ground_elevation = self._ground_elevation
+        if self._triangulator:
+            self._triangulator.ground_elevation = self._ground_elevation
+        self._update_status()
+
     # ═══════════════════════════════════════════════════════════════
-    # 视频控制 (不变)
+    # 视频跟踪
     # ═══════════════════════════════════════════════════════════════
+
+    def _add_tracker(self, point: tuple, init_distance: float):
+        """视频模式下为当前选点创建跟踪器"""
+        if self._current_frame is None:
+            return
+        if len(self._trackers) >= 5:
+            self._status_label.setText("最多同时跟踪 5 个点"); return
+
+        tracker = PointTracker(self._current_frame, point, init_distance, self._video_frame_idx)
+        self._trackers.append(tracker)
+        self._tracking_active = True
+        self._btn_start_track.setEnabled(False)
+        self._btn_stop_track.setEnabled(True)
+        self._lbl_track_status.setText(f"跟踪中: {len(self._trackers)} 个点")
+        self._lbl_track_status.setStyleSheet("font-size: 12px; color: #1565C0; font-weight: bold;")
+        self._triangulator = MultiViewTriangulator(self._active_camera, self._ground_elevation)
+
+        # 初始化三角化帧缓存
+        self._tracking_frames.clear()
+        self._tracking_frames.append({
+            "pixel": point, "pose": self._get_current_pose(),
+            "frame_idx": self._video_frame_idx,
+        })
+
+        self._status_label.setText(f"开始跟踪点 [{len(self._trackers)}/5]")
+        self._chart.clear()
+        self._viewer.clear_tracked_positions()
+
+    def _on_start_tracking(self):
+        """手动开始跟踪所有已有选点"""
+        if not self._is_video_mode or not self._selected_points:
+            return
+        self._trackers.clear()
+        for pt, res in zip(self._selected_points, self._results):
+            dist = res.get("slant_distance", 100)
+            t = PointTracker(self._current_frame, pt, dist, self._video_frame_idx)
+            self._trackers.append(t)
+        self._tracking_active = True
+        self._btn_start_track.setEnabled(False)
+        self._btn_stop_track.setEnabled(True)
+        self._lbl_track_status.setText(f"跟踪中: {len(self._trackers)} 个点")
+        self._lbl_track_status.setStyleSheet("font-size: 12px; color: #1565C0; font-weight: bold;")
+        self._triangulator = MultiViewTriangulator(self._active_camera, self._ground_elevation)
+        self._chart.clear()
+
+    def _on_stop_tracking(self):
+        self._tracking_active = False
+        self._btn_start_track.setEnabled(True)
+        self._btn_stop_track.setEnabled(False)
+        self._lbl_track_status.setText("已停止")
+        self._lbl_track_status.setStyleSheet("font-size: 12px; color: #888;")
+        # 批量精化
+        if self._tracking_frames and len(self._tracking_frames) >= 4 and self._triangulator:
+            refined = self._triangulator.refine(self._tracking_frames)
+            if refined and refined.get("reprojection_error", 999) < 2.0:
+                d_tri = refined["slant_distance"]
+                if self._results:
+                    d_gp = self._results[0].get("slant_distance", 0)
+                    if d_gp > 0 and abs(d_tri - d_gp) / d_gp > 0.05:
+                        self._status_label.setText(f"精化完成: 三角化={d_tri:.1f}m vs 地平面={d_gp:.1f}m (偏差>5%)")
+                    else:
+                        self._status_label.setText(f"精化完成: {d_tri:.1f}m (校验通过)")
+                self._chart.add_check(self._video_frame_idx, d_tri, "精化")
+
+    def _update_tracking(self, frame, frame_idx: int):
+        """每视频帧更新所有跟踪器"""
+        pose = self._get_current_pose()
+        tracked_data = []
+        chart_tracks = []
+
+        alive_count = 0
+        for t_idx, tracker in enumerate(self._trackers):
+            if tracker.is_dead:
+                continue
+            alive_count += 1
+
+            state = tracker.track(frame, frame_idx)
+
+            # 测距
+            if pose and not tracker.is_lost and state.quality >= 0:
+                result = self._calculator.calculate_distance(pose,
+                    (round(state.pixel[0]), round(state.pixel[1])))
+                if result.get("valid"):
+                    dt = 1.0 / 30.0
+                    tracker.apply_measurement(
+                        result["slant_distance"], result["horizontal_distance"],
+                        result["height_diff"], dt, True)
+                else:
+                    tracker.kalman_predict(1.0 / 30.0)
+            elif tracker.is_lost:
+                tracker.kalman_predict(1.0 / 30.0)
+
+            # 跟踪标记数据
+            trail = [(s.pixel[0], s.pixel[1]) for s in tracker.history[-20:]]
+            tracked_data.append({
+                "pixel": (round(state.pixel[0]), round(state.pixel[1])),
+                "distance": tracker.current_distance if not tracker.is_lost else 0,
+                "quality": state.quality,
+                "color_idx": t_idx,
+                "trail": trail,
+            })
+
+            # 折线图数据
+            chart_tracks.append([
+                {"frame_idx": s.frame_idx, "slant": s.slant_distance, "quality": s.quality}
+                for s in tracker.history[-300:]
+            ])
+
+            # 三角化帧缓存（仅对第一个跟踪点）
+            if t_idx == 0 and state.quality >= 0.3 and pose:
+                self._tracking_frames.append({
+                    "pixel": (round(state.pixel[0]), round(state.pixel[1])),
+                    "pose": pose, "frame_idx": frame_idx,
+                })
+                if len(self._tracking_frames) > 30:
+                    self._tracking_frames.pop(0)
+
+        # 更新视图
+        if tracked_data:
+            self._viewer.set_tracked_positions(tracked_data)
+
+        if chart_tracks:
+            self._chart.set_tracks(chart_tracks)
+
+        # 条件三角化校验
+        if self._triangulator and len(self._tracking_frames) >= 10:
+            poses_arr = np.array([[f["pose"].x_offset, f["pose"].y_offset, f["pose"].height - self._ground_elevation]
+                                  for f in self._tracking_frames])
+            baseline = np.max(np.linalg.norm(poses_arr - poses_arr[0], axis=1))
+            if baseline >= 10:
+                tri_result = self._triangulator.solve(self._tracking_frames)
+                if tri_result and tri_result.get("reprojection_error", 999) < 2.0:
+                    d_tri = tri_result["slant_distance"]
+                    d_gp = self._trackers[0].current_distance
+                    if d_gp > 0 and abs(d_tri - d_gp) / d_gp > 0.05:
+                        self._chart.add_check(frame_idx, d_tri, "校验")
+                        self._lbl_track_status.setText(
+                            f"跟踪中: {alive_count}点 | 校验: {d_tri:.0f}m vs {d_gp:.0f}m (偏差>5%)")
+                        self._lbl_track_status.setStyleSheet(
+                            "font-size: 12px; color: #FF7D00; font-weight: bold;")
+                self._tracking_frames.clear()
+
+        # 状态
+        if alive_count == 0:
+            self._lbl_track_status.setText("跟踪丢失")
+            self._lbl_track_status.setStyleSheet("font-size: 12px; color: #F53F3F; font-weight: bold;")
+            self._btn_stop_track.setEnabled(False)
+            self._btn_start_track.setEnabled(True)
+        elif self._tracking_active:
+            self._lbl_track_status.setText(f"跟踪中: {alive_count} 个点")
+            self._lbl_track_status.setStyleSheet("font-size: 12px; color: #1565C0; font-weight: bold;")
 
     def _stop_video_worker(self):
         if self._video_worker: self._video_worker.stop(); self._video_worker.wait(); self._video_worker = None
@@ -945,6 +1209,9 @@ class MainWindow(QMainWindow):
         self._video_slider.blockSignals(True); self._video_slider.setValue(idx); self._video_slider.blockSignals(False)
         if self._frame_counter % 3 == 0:
             self._viewer.load_image(frame); self._viewer.set_points(self._selected_points)
+        # 跟踪更新
+        if self._tracking_active and self._trackers:
+            self._update_tracking(frame, idx)
 
     def _toggle_video_play(self):
         if self._video_worker is None: return

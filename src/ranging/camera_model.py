@@ -13,7 +13,7 @@ class CameraParams:
     width: int  # 图像宽度
     height: int  # 图像高度
     distortion: np.ndarray = field(default_factory=lambda: np.zeros(5))  # 畸变系数 [k1,k2,p1,p2,k3]
-    extrinsic_rotation: np.ndarray = field(default_factory=lambda: np.eye(3))  # 相机→机体旋转矩阵
+    extrinsic_rotation: np.ndarray = field(default_factory=lambda: np.eye(3))  # 相机→机体坐标轴对齐矩阵 (固定安装偏置)
     extrinsic_translation: np.ndarray = field(default_factory=lambda: np.zeros(3))  # 相机→机体平移(m)
 
     @property
@@ -24,6 +24,27 @@ class CameraParams:
             [0, self.fy, self.cy],
             [0, 0, 1]
         ], dtype=np.float32)
+
+    def scale_to(self, actual_width: int, actual_height: int) -> "CameraParams":
+        """按实际图像分辨率缩放内参，返回新的 CameraParams。
+        fx/fy/cx/cy 按宽高比例缩放，畸变和外参不变。
+        分辨率相同时返回 self。
+        """
+        if actual_width == self.width and actual_height == self.height:
+            return self
+        sx = actual_width / self.width
+        sy = actual_height / self.height
+        return CameraParams(
+            fx=self.fx * sx,
+            fy=self.fy * sy,
+            cx=self.cx * sx,
+            cy=self.cy * sy,
+            width=actual_width,
+            height=actual_height,
+            distortion=self.distortion.copy(),
+            extrinsic_rotation=self.extrinsic_rotation.copy(),
+            extrinsic_translation=self.extrinsic_translation.copy(),
+        )
 
     @classmethod
     def from_yaml(cls, file_path: str) -> "CameraParams":

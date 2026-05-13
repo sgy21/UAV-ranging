@@ -19,8 +19,8 @@ class TestDronePose:
 
 class TestPoseParser:
     def test_from_json(self, test_data_dir):
-        pose = PoseParser.from_json(str(test_data_dir / "test_pose.json"))
-        assert pose.height == 367.6
+        pose = PoseParser.from_json(str(test_data_dir / "correct.json"))
+        assert pose.height == 487.2000122
         assert pose.azimuth_angle == 133.57
 
     def test_from_json_sequence(self, test_data_dir):
@@ -61,7 +61,7 @@ class TestDistanceCalculator:
 
     @pytest.fixture
     def pose(self, test_data_dir):
-        return PoseParser.from_json(str(test_data_dir / "test_pose.json"))
+        return PoseParser.from_json(str(test_data_dir / "correct.json"))
 
     def test_calculate_distance(self, calculator, pose):
         result = calculator.calculate_distance(pose, (960, 540))
@@ -99,7 +99,7 @@ class TestNumericalVerification:
         from src.pose import PoseParser
 
         cp = CameraParams.from_yaml(str(config_dir / "camera.yaml"))
-        pose = PoseParser.from_json(str(test_data_dir / "test_pose.json"))
+        pose = PoseParser.from_json(str(test_data_dir / "correct.json"))
         calc = DistanceCalculator(cp)
 
         # 通过代码内部方法逐步验证
@@ -126,14 +126,14 @@ class TestNumericalVerification:
         from src.pose import PoseParser
 
         cp = CameraParams.from_yaml(str(config_dir / "camera.yaml"))
-        pose = PoseParser.from_json(str(test_data_dir / "test_pose.json"))
+        pose = PoseParser.from_json(str(test_data_dir / "correct.json"))
         calc = DistanceCalculator(cp)
 
         result = calc.calculate_distance(pose, (960, 540))
-        # 高度 100m，斜距应大于 100m 且小于 500m
+        # 高度 487m，斜距应大于 100m 且小于 2000m
         assert 100 < result["slant_distance"] < 2000
         assert 0 < result["horizontal_distance"] < 2000
-        assert 360 < result["height_diff"] < 370  # 高度差应接近 367.6m
+        assert 480 < result["height_diff"] < 490  # 高度差应接近 487.2m
 
 
 class TestEdgeCases:
@@ -160,7 +160,7 @@ class TestEdgeCases:
         from src.pose import PoseParser
 
         cp = CameraParams.from_yaml(str(config_dir / "camera.yaml"))
-        pose = PoseParser.from_json(str(test_data_dir / "test_pose.json"))
+        pose = PoseParser.from_json(str(test_data_dir / "correct.json"))
         calc = DistanceCalculator(cp)
 
         result = calc.calculate_distance(pose, (960, 540))
@@ -198,3 +198,56 @@ class TestEdgeCases:
         # 图像顶部 → 射线大概率指天
         result = calc.compute_slant_range(pose, 960.0, 10.0)
         assert result is None
+
+
+class TestCameraScaling:
+    """CameraParams.scale_to 单元测试"""
+
+    @pytest.fixture
+    def base(self):
+        return CameraParams(fx=1200, fy=1200, cx=960, cy=540,
+                            width=1920, height=1080,
+                            distortion=[0.1, -0.05, 0.001, 0.001, 0.0],
+                            extrinsic_rotation=[[1, 0, 0], [0, 0, 1], [0, -1, 0]],
+                            extrinsic_translation=[0, 0, -0.1])
+
+    def test_noop_when_same_resolution(self, base):
+        scaled = base.scale_to(1920, 1080)
+        assert scaled is base
+
+    def test_uniform_downscale_intrinsics(self, base):
+        scaled = base.scale_to(960, 540)
+        assert scaled.fx == 600.0
+        assert scaled.fy == 600.0
+        assert scaled.cx == 480.0
+        assert scaled.cy == 270.0
+
+    def test_nonuniform_scale(self, base):
+        scaled = base.scale_to(960, 1080)
+        assert scaled.fx == 600.0
+        assert scaled.fy == 1200.0
+        assert scaled.cx == 480.0
+        assert scaled.cy == 540.0
+
+    def test_updates_resolution(self, base):
+        scaled = base.scale_to(1280, 720)
+        assert scaled.width == 1280
+        assert scaled.height == 720
+
+    def test_distortion_unchanged(self, base):
+        import numpy as np
+        scaled = base.scale_to(960, 540)
+        assert np.allclose(scaled.distortion, base.distortion)
+
+    def test_extrinsics_unchanged(self, base):
+        import numpy as np
+        scaled = base.scale_to(960, 540)
+        assert np.allclose(scaled.extrinsic_rotation, base.extrinsic_rotation)
+        assert np.allclose(scaled.extrinsic_translation, base.extrinsic_translation)
+
+    def test_scaled_is_independent(self, base):
+        scaled = base.scale_to(960, 540)
+        assert scaled is not base
+        # 修改返回值不影响原始
+        scaled.fx = 999.0
+        assert base.fx == 1200.0

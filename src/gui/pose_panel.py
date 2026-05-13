@@ -24,7 +24,7 @@ class PosePanel(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
 
         # 姿态值显示
-        group = QGroupBox("当前姿态")
+        group = QGroupBox("吊舱姿态 (假设无人机水平)")
         form = QFormLayout(group)
 
         self._azimuth = QLabel("--")

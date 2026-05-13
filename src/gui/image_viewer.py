@@ -25,6 +25,12 @@ class ImageViewer(QGraphicsView):
     ]
     _HIGHLIGHT = QColor(255, 255, 0)
 
+    _QUALITY_COLORS = {
+        "good": QColor(0, 200, 80),
+        "warn": QColor(255, 180, 30),
+        "lost": QColor(255, 60, 60),
+    }
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._scene = QGraphicsScene(self)
@@ -34,6 +40,7 @@ class ImageViewer(QGraphicsView):
         self._image_shape: tuple[int, int] = (0, 0)
         self._highlighted: int = -1
 
+        self._tracked: list[dict] = []  # [{pixel, distance, quality, color_idx, trail}, ...]
         self._selection_mode: bool = False
         self._dragging: bool = False
         self._drag_start = None
@@ -77,6 +84,11 @@ class ImageViewer(QGraphicsView):
         self._scene.setSceneRect(0, 0, w, h)
         self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
         self._redraw_markers()
+
+    @property
+    def image_shape(self) -> tuple[int, int] | None:
+        """当前加载图像的实际分辨率 (w, h)，无图像时返回 None"""
+        return self._image_shape
 
     def set_points(self, points: list[tuple[int, int]]):
         self._points = list(points)
@@ -122,6 +134,68 @@ class ImageViewer(QGraphicsView):
             text.setFont(font)
             text.setPos(label_x - 5, label_y - 10)
             text.setZValue(11)
+        # 跟踪标记
+        for t in self._tracked:
+            self._draw_tracked_marker(t)
+
+    def set_tracked_positions(self, tracked: list[dict]):
+        """设置跟踪点数据并重绘。
+
+        tracked: [{"pixel": (x,y), "distance": float, "quality": float,
+                    "color_idx": int, "trail": [(x,y), ...]}, ...]
+        """
+        self._tracked = tracked
+        self._redraw_markers()
+
+    def clear_tracked_positions(self):
+        self._tracked.clear()
+        self._redraw_markers()
+
+    def _draw_tracked_marker(self, t: dict):
+        x, y = t["pixel"]
+        dist = t.get("distance", 0)
+        quality = t.get("quality", 1.0)
+        color = self._COLORS[t.get("color_idx", 0) % len(self._COLORS)]
+        cross_s = 10
+
+        # 质量状态环
+        if quality >= 0.6:
+            ring_color = self._QUALITY_COLORS["good"]
+        elif quality >= 0.3:
+            ring_color = self._QUALITY_COLORS["warn"]
+        else:
+            ring_color = self._QUALITY_COLORS["lost"]
+        ring_pen = QPen(ring_color, 3)
+        ring_pen.setCosmetic(True)
+        self._scene.addEllipse(x - 8, y - 8, 16, 16, ring_pen)
+
+        # 十字
+        pen = QPen(color, 2)
+        pen.setCosmetic(True)
+        self._scene.addLine(x - cross_s, y, x + cross_s, y, pen)
+        self._scene.addLine(x, y - cross_s, x, y + cross_s, pen)
+
+        # 轨迹尾迹（最近 20 帧）
+        trail = t.get("trail", [])
+        if len(trail) > 1:
+            trail_pen = QPen(color, 1)
+            trail_pen.setCosmetic(True)
+            trail_pen.setStyle(Qt.PenStyle.DashLine)
+            recent = trail[-20:]
+            for i in range(len(recent) - 1):
+                self._scene.addLine(recent[i][0], recent[i][1],
+                                    recent[i+1][0], recent[i+1][1], trail_pen)
+
+        # 距离标签
+        if dist > 0:
+            label = self._scene.addText(f"{dist:.0f}m")
+            label.setDefaultTextColor(color)
+            font = QFont()
+            font.setPixelSize(12)
+            font.setBold(True)
+            label.setFont(font)
+            label.setPos(x + 14, y - 26)
+            label.setZValue(11)
 
     # ── 鼠标事件 ──────────────────────────────────────────────
 
@@ -199,6 +273,7 @@ class ImageViewer(QGraphicsView):
 
     def render_annotated(self) -> np.ndarray:
         """将当前场景（含标注）渲染为 BGR numpy 数组，用于保存"""
+        from PySide6.QtCore import QBuffer, QByteArray, QIODevice
         rect = self._scene.sceneRect()
         w, h = int(rect.width()), int(rect.height())
         img = QImage(w, h, QImage.Format.Format_RGB888)
@@ -207,6 +282,10 @@ class ImageViewer(QGraphicsView):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         self._scene.render(painter, rect, rect)
         painter.end()
-        ptr = img.constBits()
-        arr = np.ndarray(shape=(h, w, 3), dtype=np.uint8, buffer=ptr, strides=(w * 3, 3, 1)).copy()
-        return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        buf = QByteArray()
+        qbuf = QBuffer(buf)
+        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(qbuf, "PNG")
+        qbuf.close()
+        arr = np.frombuffer(buf.data(), dtype=np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)

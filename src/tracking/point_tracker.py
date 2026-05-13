@@ -1,0 +1,234 @@
+"""点跟踪模块 — LK 光流 + NCC 回退 + 质量评分 + Kalman 滤波"""
+import cv2
+import numpy as np
+from dataclasses import dataclass, field
+from typing import Optional, List, Tuple
+from src.distance.kalman_filter import KalmanFilter
+
+
+@dataclass
+class TrackState:
+    """单点跟踪状态"""
+    frame_idx: int
+    pixel: Tuple[float, float]
+    quality: float = 1.0
+    slant_distance: float = 0.0
+    raw_slant: float = 0.0
+    horizontal_distance: float = 0.0
+    height_diff: float = 0.0
+    valid: bool = True
+
+
+class PointTracker:
+    """单点跟踪器：LK 光流逐帧跟踪 + NCC 模板匹配回退 + Kalman 滤波"""
+
+    LK_WIN = (31, 31)
+    LK_MAX_LEVEL = 3
+    LK_CRITERIA = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03)
+    FB_THRESH = 1.0
+    NCC_SEARCH = 50
+    NCC_WIN = 31
+    LOST_CONSECUTIVE = 3
+    MAX_LOST_PREDICT = 10
+
+    def __init__(self, init_frame: np.ndarray, pixel: Tuple[int, int],
+                 init_distance: float, frame_idx: int = 0):
+        """
+        Args:
+            init_frame: 选点帧图像 (灰度)
+            pixel: 初始像素坐标
+            init_distance: 初始测距结果 (m)
+            frame_idx: 起始帧号
+        """
+        self._prev_gray = cv2.cvtColor(init_frame, cv2.COLOR_BGR2GRAY) if init_frame.ndim == 3 else init_frame
+        self._prev_pt = np.array([[pixel]], dtype=np.float32)
+        self._ref_template = self._extract_template(self._prev_gray, pixel)
+        self._start_pixel = pixel
+        self._start_frame = frame_idx
+        self._lost_count = 0
+        self._predict_only = 0
+        self._kf = KalmanFilter(process_noise=0.05, measurement_noise=1.0,
+                                initial_estimate=init_distance, initial_uncertainty=5.0)
+
+        self.history: List[TrackState] = []
+        self._record(frame_idx, (float(pixel[0]), float(pixel[1])), 1.0,
+                     init_distance, init_distance, 0.0, 0.0, True)
+
+    def _extract_template(self, gray: np.ndarray, pt: Tuple[int, int]) -> np.ndarray:
+        h, w = gray.shape
+        x, y = int(pt[0]), int(pt[1])
+        r = self.NCC_WIN // 2
+        x0, x1 = max(0, x - r), min(w, x + r + 1)
+        y0, y1 = max(0, y - r), min(h, y + r + 1)
+        return gray[y0:y1, x0:x1].copy()
+
+    def _compute_ncc(self, gray: np.ndarray, pt: Tuple[float, float]) -> float:
+        """计算 NCC 匹配分数"""
+        h, w = gray.shape
+        x, y = int(pt[0]), int(pt[1])
+        r = self.NCC_WIN // 2
+        x0, x1 = max(0, x - r), min(w, x + r + 1)
+        y0, y1 = max(0, y - r), min(h, y + r + 1)
+        patch = gray[y0:y1, x0:x1]
+        if patch.shape != self._ref_template.shape:
+            return 0.0
+        mu_t = np.mean(self._ref_template)
+        mu_p = np.mean(patch)
+        num = np.sum((self._ref_template - mu_t) * (patch - mu_p))
+        den = np.sqrt(np.sum((self._ref_template - mu_t)**2) * np.sum((patch - mu_p)**2))
+        return float(num / den) if den > 1e-10 else 0.0
+
+    def track(self, frame: np.ndarray, frame_idx: int) -> TrackState:
+        """主跟踪方法：LK → 质量评分 → 返回跟踪状态。
+
+        Returns:
+            TrackState，其中 quality < 0 表示跟踪丢失
+        """
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        h, w = gray.shape
+
+        # 1. LK 光流
+        next_pts, status, err = cv2.calcOpticalFlowPyrLK(
+            self._prev_gray, gray, self._prev_pt, None,
+            winSize=self.LK_WIN, maxLevel=self.LK_MAX_LEVEL, criteria=self.LK_CRITERIA)
+
+        lk_ok = status[0, 0] == 1
+        lk_pt = (float(next_pts[0, 0, 0]), float(next_pts[0, 0, 1])) if lk_ok else self._prev_pt[0]
+
+        # 检查是否在画面内
+        in_bounds = 0 <= lk_pt[0] < w and 0 <= lk_pt[1] < h
+
+        # 2. 前向后向误差
+        fb_err = 999.0
+        if lk_ok and in_bounds:
+            back_pts, back_s, _ = cv2.calcOpticalFlowPyrLK(
+                gray, self._prev_gray, next_pts, None,
+                winSize=self.LK_WIN, maxLevel=self.LK_MAX_LEVEL, criteria=self.LK_CRITERIA)
+            if back_s[0, 0] == 1:
+                fb_err = np.linalg.norm(back_pts[0] - self._prev_pt[0])
+
+        # 3. NCC 回退 / 验证
+        ncc_score = 0.0
+        use_pt = lk_pt
+        if lk_ok and in_bounds and fb_err < self.FB_THRESH:
+            # LK 通过：用 NCC 验证
+            ncc_score = self._compute_ncc(gray, lk_pt)
+        elif in_bounds:
+            # LK 失败：NCC 模板匹配回退
+            best_pt = self._ncc_search(gray, lk_pt)
+            if best_pt is not None:
+                use_pt = best_pt
+                ncc_score = self._compute_ncc(gray, best_pt)
+            else:
+                use_pt = lk_pt
+
+        # 4. 质量评分 (0~1)
+        if lk_ok and in_bounds and fb_err < self.FB_THRESH:
+            fb_quality = max(0.0, 1.0 - fb_err / self.FB_THRESH)
+            quality = 0.7 * fb_quality + 0.3 * max(0.0, ncc_score)
+        elif ncc_score > 0.5:
+            quality = 0.3 * ncc_score
+        else:
+            quality = 0.0
+
+        # 5. 丢失检测
+        if quality < 0.3 or not in_bounds:
+            self._lost_count += 1
+        else:
+            self._lost_count = 0
+
+        if self._lost_count >= self.LOST_CONSECUTIVE:
+            quality = -1.0  # LOST
+
+        # 更新内部状态用于下一帧
+        self._prev_gray = gray.copy()
+        self._prev_pt = np.array([[use_pt]], dtype=np.float32)
+
+        state = TrackState(frame_idx=frame_idx, pixel=use_pt, quality=quality)
+        self.history.append(state)
+        if len(self.history) > 300:
+            self.history.pop(0)
+        return state
+
+    def _ncc_search(self, gray: np.ndarray, guess: Tuple[float, float]) -> Optional[Tuple[float, float]]:
+        """在猜测位置 ±NCC_SEARCH 范围内模板匹配"""
+        h, w = gray.shape
+        x0 = max(0, int(guess[0]) - self.NCC_SEARCH)
+        y0 = max(0, int(guess[1]) - self.NCC_SEARCH)
+        x1 = min(w, int(guess[0]) + self.NCC_SEARCH)
+        y1 = min(h, int(guess[1]) + self.NCC_SEARCH)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        search = gray[y0:y1, x0:x1]
+        if search.shape[0] < self._ref_template.shape[0] or search.shape[1] < self._ref_template.shape[1]:
+            return None
+        result = cv2.matchTemplate(search, self._ref_template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        if max_val < 0.4:
+            return None
+        return (x0 + max_loc[0] + self.NCC_WIN // 2, y0 + max_loc[1] + self.NCC_WIN // 2)
+
+    def apply_kalman(self, measurement: float, dt: float = 1.0) -> float:
+        """卡尔曼滤波 update。返回滤波后的距离。"""
+        if self._lost_count >= self.LOST_CONSECUTIVE:
+            self._predict_only += 1
+            if self._predict_only > self.MAX_LOST_PREDICT:
+                return -1.0
+            self._kf.predict(dt)
+            return self._kf.get_position()
+
+        self._predict_only = 0
+        filtered, _ = self._kf.filter(measurement, dt)
+        return filtered
+
+    def kalman_predict(self, dt: float = 1.0) -> float:
+        self._predict_only += 1
+        self._kf.predict(dt)
+        return self._kf.get_position()
+
+    def apply_measurement(self, slant_distance: float, horizontal_distance: float,
+                          height_diff: float, dt: float, valid: bool):
+        """将测距结果应用到跟踪器状态。更新最近一条 history。"""
+        if self.history:
+            state = self.history[-1]
+            state.raw_slant = slant_distance if valid else -1.0
+            state.slant_distance = self.apply_kalman(slant_distance if valid else state.slant_distance, dt)
+            state.horizontal_distance = horizontal_distance if valid else state.horizontal_distance
+            state.height_diff = height_diff if valid else state.height_diff
+            state.valid = valid
+
+    def _record(self, frame_idx, pixel, quality, slant, raw, horiz, hdiff, valid):
+        self.history.append(TrackState(
+            frame_idx=frame_idx, pixel=pixel, quality=quality,
+            slant_distance=slant, raw_slant=raw,
+            horizontal_distance=horiz, height_diff=hdiff, valid=valid))
+
+    @property
+    def is_lost(self) -> bool:
+        return self._lost_count >= self.LOST_CONSECUTIVE
+
+    @property
+    def is_dead(self) -> bool:
+        return self._predict_only > self.MAX_LOST_PREDICT
+
+    @property
+    def current_distance(self) -> float:
+        return self._kf.get_position()
+
+    @property
+    def current_pixel(self) -> Tuple[float, float]:
+        if self.history:
+            return self.history[-1].pixel
+        return self._start_pixel
+
+    @property
+    def quality(self) -> float:
+        if self.history:
+            return self.history[-1].quality
+        return 1.0
+
+    def reinit_at(self, frame: np.ndarray, pixel: Tuple[int, int]):
+        """视频跳转后重新初始化"""
+        self._prev_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        self._prev_pt = np.array([[pixel]], dtype=np.float32)
+        self._lost_count = 0

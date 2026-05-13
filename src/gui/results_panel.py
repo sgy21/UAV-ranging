@@ -14,6 +14,7 @@ _COLS = [
     "斜距(m)", "几何(m)", "融合(m)",
     "水平(m)", "高度差(m)", "不确定度(m)",
     "世界X", "世界Y", "世界Z",
+    "质量", "方法",
     "参考_GPS(m)", "参考_混合(m)", "绝误(m)", "相误(%)",
 ]
 _COL_KEYS = [
@@ -21,6 +22,7 @@ _COL_KEYS = [
     "slant_distance", "geometric_distance", "fused_distance",
     "horizontal_distance", "height_diff", "uncertainty",
     "world_x", "world_y", "world_z",
+    "quality", "method",
     "ref_dist_gps", "ref_dist_mixed", "abs_error", "rel_error_pct",
 ]
 
@@ -103,6 +105,8 @@ class ResultsPanel(QWidget):
             "world_x": float(wc[0]) if wc else 0,
             "world_y": float(wc[1]) if len(wc) > 1 else 0,
             "world_z": float(wc[2]) if len(wc) > 2 else 0,
+            "quality": self._fmt_quality(r.get("quality")),
+            "method": r.get("method", "地平面"),
             "ref_dist_gps": None,
             "ref_dist_mixed": None,
             "abs_error": None,
@@ -135,6 +139,24 @@ class ResultsPanel(QWidget):
         rows = set(item.row() for item in self._table.selectedItems())
         if len(rows) == 1:
             self.row_selected.emit(rows.pop())
+
+    @staticmethod
+    def _fmt_quality(q) -> str:
+        if q is None:
+            return "—"
+        if isinstance(q, str):
+            return q
+        try:
+            v = float(q)
+        except (TypeError, ValueError):
+            return str(q)
+        if v >= 0.6:
+            return f"正常({v:.2f})"
+        elif v >= 0.3:
+            return f"警告({v:.2f})"
+        elif v >= 0:
+            return f"丢失({v:.2f})"
+        return "LOST"
 
     def _on_context_menu(self, pos):
         row = self._table.rowAt(pos.y())
