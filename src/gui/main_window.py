@@ -37,6 +37,7 @@ class MainWindow(QMainWindow):
 
         self._base_camera: CameraParams | None = None
         self._active_camera: CameraParams | None = None
+        self._zoom_factor: float = 1.0
         self._calculator: DistanceCalculator | None = None
         self._pose: DronePose | None = None
         self._results: list[dict] = []
@@ -219,9 +220,13 @@ class MainWindow(QMainWindow):
         sep = QLabel("")
         sep.setFixedHeight(2)
         layout.addWidget(sep)
-        btn = QPushButton("保存工程")
+        btn = QPushButton("保存结果")
         btn.setProperty("btn", "secondary")
         btn.clicked.connect(self._save_project)
+        layout.addWidget(btn)
+        btn = QPushButton("加载结果")
+        btn.setProperty("btn", "secondary")
+        btn.clicked.connect(self._load_project)
         layout.addWidget(btn)
         return card
 
@@ -237,6 +242,16 @@ class MainWindow(QMainWindow):
         self._input_ground_elev._input.setText("0.0")
         self._input_ground_elev._input.textChanged.connect(self._on_ground_elevation_changed)
         layout.addWidget(self._input_ground_elev)
+
+        self._input_zoom = self._make_gps_input("变焦倍数:", "×")
+        self._input_zoom._input.setText("1.0")
+        self._input_zoom._input.textChanged.connect(self._on_zoom_changed)
+        layout.addWidget(self._input_zoom)
+
+        btn_recalc = QPushButton("重算全部结果")
+        btn_recalc.setProperty("btn", "secondary")
+        btn_recalc.clicked.connect(self._on_recalculate)
+        layout.addWidget(btn_recalc)
 
         layout.addWidget(QLabel(""))
         hint = QLabel("完整参数编辑 → 右侧「相机参数」标签页")
@@ -365,8 +380,8 @@ class MainWindow(QMainWindow):
             ("打开视频(&V)...", self._open_video, "Ctrl+V"),
             ("打开姿态(&P)...", self._open_pose, "Ctrl+P"),
             ("", None, None),
-            ("保存工程(&S)...", self._save_project, "Ctrl+S"),
-            ("加载工程(&L)...", self._load_project, "Ctrl+L"),
+            ("保存结果(&S)...", self._save_project, "Ctrl+S"),
+            ("加载结果(&L)...", self._load_project, "Ctrl+L"),
             ("", None, None),
             ("导出结果 CSV(&E)...", self._export_csv, "Ctrl+E"),
             ("", None, None),
@@ -434,7 +449,7 @@ class MainWindow(QMainWindow):
             self._lbl_cy.setText(f"cy: {self._active_camera.cy:.1f}")
 
     def _sync_camera_to_image(self):
-        """根据实际图像分辨率缩放内参，重建 calculator 和 triangulator"""
+        """根据实际图像分辨率缩放内参 + 变焦因子，重建 calculator 和 triangulator"""
         if self._base_camera is None:
             return
         shape = self._viewer.image_shape
@@ -442,6 +457,8 @@ class MainWindow(QMainWindow):
             self._active_camera = self._base_camera.scale_to(*shape)
         else:
             self._active_camera = self._base_camera
+        if self._zoom_factor != 1.0:
+            self._active_camera = self._active_camera.with_zoom(self._zoom_factor)
         self._calculator = DistanceCalculator(self._active_camera, self._ground_elevation)
         if self._triangulator is not None:
             self._triangulator = MultiViewTriangulator(self._active_camera, self._ground_elevation)
@@ -532,11 +549,14 @@ class MainWindow(QMainWindow):
         if not self._results:
             QMessageBox.information(self, "提示", "没有可保存的测距结果")
             return
-        json_path, _ = QFileDialog.getSaveFileName(self, "保存工程", "output/project.json", "JSON (*.json)")
-        if not json_path: return
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        json_dir = Path("output/results")
+        img_dir = Path("output/images")
+        json_dir.mkdir(parents=True, exist_ok=True)
+        img_dir.mkdir(parents=True, exist_ok=True)
 
-        json_file = Path(json_path)
-        img_path = json_file.with_suffix(".png")
+        json_path = json_dir / f"{ts}.json"
+        img_path = img_dir / f"{ts}.png"
 
         # 保存标注图片
         try:
@@ -547,45 +567,51 @@ class MainWindow(QMainWindow):
             return
 
         project = {
-            "version": "1.1", "saved_at": datetime.now().isoformat(),
-            "source": {
-                "type": "video" if self._is_video_mode else "image",
-                "path": self._image_path or self._video_path,
-                "annotated": str(img_path),
+            "meta": {
+                "version": "1.2",
+                "saved_at": datetime.now().isoformat(),
+                "image_file": str(img_path),
             },
-            "pose": {"path": self._pose_path, "snapshot": self._pose_to_dict(self._pose) if self._pose else None},
-            "camera": self._camera_to_dict(),
-            "camera_gps": {
-                "latitude": self._camera_gps.latitude,
-                "longitude": self._camera_gps.longitude,
-                "altitude": self._camera_gps.altitude,
-            } if self._camera_gps else None,
-            "points": [
-                {"pixel_x": pt[0], "pixel_y": pt[1], "frame_idx": res.get("frame_idx", 0),
-                 "results": {
-                     "slant_distance": res.get("slant_distance", 0),
-                     "geometric_distance": res.get("geometric_distance", 0),
-                     "fused_distance": res.get("fused_distance", 0),
-                     "horizontal_distance": res.get("horizontal_distance", 0),
-                     "height_diff": res.get("height_diff", 0),
-                     "world_coords": list(res.get("target_world_coords", [0, 0, 0])),
-                 }}
-                for pt, res in zip(self._selected_points, self._results)
-            ],
-            "points_gps": [
-                self._results_panel.get_row_gps(i)
-                for i in range(len(self._results))
-            ],
+            "input": {
+                "source": self._image_path or self._video_path,
+                "camera": self._camera_to_dict(),
+                "pose": self._pose_to_dict(self._pose) if self._pose else None,
+                "params": {
+                    "变焦倍数": self._zoom_factor,
+                    "地面高程": self._ground_elevation,
+                },
+                "points": [
+                    {"像素X": pt[0], "像素Y": pt[1]}
+                    for pt in self._selected_points
+                ],
+            },
+            "output": {
+                "results": [
+                    {
+                        "像素X": res.get("pixel_coords", (0,0))[0],
+                        "像素Y": res.get("pixel_coords", (0,0))[1],
+                        "斜距": res.get("slant_distance", 0),
+                        "水平距离": res.get("horizontal_distance", 0),
+                        "高度差": res.get("height_diff", 0),
+                        "世界X": res.get("target_world_coords", (0,0,0))[0],
+                        "世界Y": res.get("target_world_coords", (0,0,0))[1],
+                        "世界Z": res.get("target_world_coords", (0,0,0))[2],
+                        "不确定度": res.get("uncertainty", 0),
+                        "方法": res.get("method", "地平面"),
+                    }
+                    for res in self._results
+                ]
+            },
         }
         try:
             with open(json_path, 'w', encoding='utf-8') as f:
                 json.dump(project, f, ensure_ascii=False, indent=2)
-            self._status_label.setText(f"工程已保存: {json_file.name} + {img_path.name}")
+            self._status_label.setText(f"结果已保存: {json_path.name}  +  {img_path.name}")
         except Exception as e:
             QMessageBox.warning(self, "错误", f"保存失败: {e}")
 
     def _load_project(self):
-        path, _ = QFileDialog.getOpenFileName(self, "加载工程", "output", "JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "加载结果", "output/results", "JSON (*.json)")
         if not path: return
         try:
             with open(path, 'r', encoding='utf-8') as f:
@@ -593,72 +619,115 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "错误", f"读取失败: {e}")
             return
-        src = proj.get("source", {})
-        src_path = src.get("path", "")
-        annotated_path = src.get("annotated", "")
 
-        # 优先用原始图片，不存在则回退到标注图
+        meta = proj.get("meta", {})
+        inp = proj.get("input", {})
+
+        # 确定图片来源：优先原始图 → 标注图(相对路径) → 警告
+        src_path = inp.get("source", "")
+        img_file = meta.get("image_file", "")
         loaded = False
         if src_path and Path(src_path).exists():
             img = cv2.imread(src_path)
             if img is not None:
                 loaded = True
-        if not loaded and annotated_path and Path(annotated_path).exists():
-            img = cv2.imread(annotated_path)
-            if img is not None:
-                loaded = True
-                src_path = annotated_path
+        if not loaded and img_file:
+            # 相对路径 → 从项目根目录解析
+            img_path = Path(img_file)
+            if not img_path.is_absolute():
+                img_path = Path.cwd() / img_path
+            if img_path.exists():
+                img = cv2.imread(str(img_path))
+                if img is not None:
+                    loaded = True
+                    src_path = str(img_path)
         if not loaded:
             QMessageBox.warning(self, "警告",
-                f"源文件不存在: {src_path}\n标注图也不存在: {annotated_path}\n请手动打开图片后重新加载工程")
+                f"源图片不存在: {src_path}\n标注图也不存在: {img_file}\n请手动打开图片后重新加载")
             return
-        if src.get("type") == "video":
-            self._open_video_at(src_path)
+
+        self._image_path = src_path
+        self._is_video_mode = False
+        self._video_controls.setVisible(False)
+        self._stop_video_worker()
+        self._clear_all()
+        self._current_frame = img.copy()
+        self._viewer.load_image(img)
+        self._sync_camera_to_image()
+
+        # 恢复姿态
+        pose_data = inp.get("pose")
+        if pose_data:
+            self._pose = DronePose.from_dict(pose_data)
+            self._pose_panel.set_pose(self._pose)
         else:
-            self._image_path = src_path
-            self._is_video_mode = False
-            self._video_controls.setVisible(False)
-            self._clear_all()
-            self._current_frame = img.copy()
-            self._viewer.load_image(img)
-            self._sync_camera_to_image()
-        pose_data = proj.get("pose", {})
-        pose_path = pose_data.get("path", "")
-        if pose_path and Path(pose_path).exists():
-            self._open_pose_at(pose_path)
-        cam_data = proj.get("camera")
+            pose_path = proj.get("pose", {}).get("path", "")
+            if pose_path and Path(pose_path).exists():
+                self._open_pose_at(pose_path)
+
+        # 恢复参数
+        params = inp.get("params", {})
+        self._ground_elevation = float(params.get("地面高程", 0))
+        self._input_ground_elev._input.setText(str(self._ground_elevation))
+        self._zoom_factor = float(params.get("变焦倍数", 1.0))
+        self._input_zoom._input.setText(str(self._zoom_factor))
+
+        # 恢复相机 — 保存的是 base 参数，变焦由 params 单独管理
+        cam_data = inp.get("camera")
         if cam_data and self._base_camera:
-            self._apply_camera_dict(cam_data)
-        points = proj.get("points", [])
+            self._base_camera = CameraParams(
+                fx=float(cam_data["fx"]), fy=float(cam_data["fy"]),
+                cx=float(cam_data["cx"]), cy=float(cam_data["cy"]),
+                width=int(cam_data.get("width", self._base_camera.width)),
+                height=int(cam_data.get("height", self._base_camera.height)),
+                distortion=np.array(cam_data.get("distortion", [0]*5), dtype=np.float32),
+                extrinsic_rotation=np.array(cam_data.get("extrinsic_rotation", [[1,0,0],[0,1,0],[0,0,1]]), dtype=np.float32),
+                extrinsic_translation=np.array(cam_data.get("extrinsic_translation", [0,0,0]), dtype=np.float32),
+            )
+            self._camera_panel.load_from_config(self._base_camera)
+        self._sync_camera_to_image()
+
+        # 恢复选点 → 重算
+        points = inp.get("points", [])
         self._selected_points.clear(); self._results.clear(); self._results_panel.clear()
         for pt_data in points:
-            px, py = pt_data["pixel_x"], pt_data["pixel_y"]
+            px = int(pt_data.get("像素X", pt_data.get("pixel_x", 0)))
+            py = int(pt_data.get("像素Y", pt_data.get("pixel_y", 0)))
             pt = (px, py)
             self._selected_points.append(pt)
             if self._calculator and self._pose:
                 pose = self._get_current_pose()
                 r = self._calculator.calculate_distance(pose, pt)
                 r['pixel_coords'] = pt
-                r['frame_idx'] = pt_data.get("frame_idx", 0)
+                r['frame_idx'] = 0
                 r['geometric_distance'] = r['horizontal_distance']
                 r['fused_distance'] = r['slant_distance']
+                r['method'] = "地平面"
                 self._results.append(r)
                 self._results_panel.add_result(pt, r)
             else:
-                saved = pt_data.get("results", {})
-                r = {'pixel_coords': pt, 'frame_idx': pt_data.get("frame_idx", 0),
-                     'slant_distance': saved.get("slant_distance", 0),
-                     'geometric_distance': saved.get("geometric_distance", 0),
-                     'fused_distance': saved.get("fused_distance", 0),
-                     'horizontal_distance': saved.get("horizontal_distance", 0),
-                     'height_diff': saved.get("height_diff", 0),
-                     'target_world_coords': tuple(saved.get("world_coords", [0, 0, 0]))}
+                # 无姿态/计算器时用保存值展示
+                outs = proj.get("output", {}).get("results", [])
+                pt_idx = len(self._results)
+                saved = outs[pt_idx] if pt_idx < len(outs) else {}
+                wc = (saved.get("世界X", 0), saved.get("世界Y", 0), saved.get("世界Z", 0))
+                r = {
+                    'pixel_coords': pt, 'frame_idx': 0,
+                    'slant_distance': saved.get("斜距", 0),
+                    'horizontal_distance': saved.get("水平距离", 0),
+                    'height_diff': saved.get("高度差", 0),
+                    'target_world_coords': wc,
+                    'uncertainty': saved.get("不确定度", 0),
+                    'method': saved.get("方法", "地平面"),
+                    'geometric_distance': saved.get("水平距离", 0),
+                    'fused_distance': saved.get("斜距", 0),
+                    'valid': True,
+                }
                 self._results.append(r)
                 self._results_panel.add_result(pt, r)
-        # 恢复 GPS 数据
-        self._restore_project_gps(proj)
-        self._rebuild_results_table()
+
         self._viewer.set_points(self._selected_points)
+        self._rebuild_results_table()
         self._right_status.setText("当前显示：测距结果")
         self._update_status()
         self._tabs.setCurrentWidget(self._results_panel)
@@ -669,11 +738,13 @@ class MainWindow(QMainWindow):
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
         if not ret: return
+        self._stop_video_worker()
         self._video_path = path
         self._is_video_mode = True
         self._video_total_frames = total
         self._video_frame_idx = 0
         self._frame_counter = 0
+        self._clear_all()
         self._current_frame = frame.copy()
         self._viewer.load_image(frame)
         self._sync_camera_to_image()
@@ -681,36 +752,17 @@ class MainWindow(QMainWindow):
         self._video_slider.setRange(0, total - 1)
         self._video_slider.setValue(0)
         self._lbl_frame.setText(f"帧: 1/{total}")
+        self._btn_play.setText("播放")
+        self._btn_start_track.setEnabled(False)
         self._start_video_worker(path)
+        self._right_status.setText(f"当前显示：视频 — {Path(path).name}")
+        self._update_status()
 
     def _open_pose_at(self, path: str):
         if self._pose_panel.load_pose_file(path):
             self._pose = self._pose_panel.current_pose()
             self._pose_path = path
 
-    def _restore_project_gps(self, proj: dict):
-        """从工程文件恢复相机 GPS 和标定点 GPS 数据"""
-        from src.utils.gps_utils import GeodeticCoord
-
-        cam_gps = proj.get("camera_gps")
-        if cam_gps:
-            lat, lon, alt = cam_gps["latitude"], cam_gps["longitude"], cam_gps["altitude"]
-            self._gps_cam_lat._input.setText(str(lat))
-            self._gps_cam_lon._input.setText(str(lon))
-            self._gps_cam_alt._input.setText(str(alt))
-            self._camera_gps = GeodeticCoord(latitude=lat, longitude=lon, altitude=alt)
-
-        points_gps = proj.get("points_gps", [])
-        for row, pt_gps in enumerate(points_gps):
-            if pt_gps is None:
-                continue
-            error_data = self._calc_gps_error(row, pt_gps)
-            self._results_panel.set_row_gps(row, pt_gps, error_data)
-            if error_data and row < len(self._results):
-                self._results[row]["ref_dist_gps"] = error_data.get("ref_dist_gps")
-                self._results[row]["ref_dist_mixed"] = error_data.get("ref_dist_mixed")
-                self._results[row]["abs_error"] = error_data.get("abs_error")
-                self._results[row]["rel_error_pct"] = error_data.get("rel_error_pct")
 
     def _pose_to_dict(self, pose): return {
         "azimuth_angle": pose.azimuth_angle, "pitch_angle": pose.pitch_angle,
@@ -720,21 +772,12 @@ class MainWindow(QMainWindow):
 
     def _camera_to_dict(self):
         if not self._base_camera: return None
-        return {"fx": self._base_camera.fx, "fy": self._base_camera.fy, "cx": self._base_camera.cx, "cy": self._base_camera.cy,
+        return {"fx": self._base_camera.fx, "fy": self._base_camera.fy,
+                "cx": self._base_camera.cx, "cy": self._base_camera.cy,
                 "width": self._base_camera.width, "height": self._base_camera.height,
                 "distortion": self._base_camera.distortion.tolist(),
                 "extrinsic_rotation": self._base_camera.extrinsic_rotation.tolist(),
                 "extrinsic_translation": self._base_camera.extrinsic_translation.tolist()}
-
-    def _apply_camera_dict(self, d: dict):
-        from src.ranging.camera_model import CameraParams
-        cp = CameraParams(fx=d["fx"], fy=d["fy"], cx=d["cx"], cy=d["cy"],
-                          width=d["width"], height=d["height"],
-                          distortion=np.array(d.get("distortion", [0]*5), dtype=np.float32),
-                          extrinsic_rotation=np.array(d.get("extrinsic_rotation", [[1,0,0],[0,1,0],[0,0,1]]), dtype=np.float32),
-                          extrinsic_translation=np.array(d.get("extrinsic_translation", [0, 0, 0]), dtype=np.float32))
-        self._camera_panel.load_from_config(cp)
-        self._camera_panel.params_changed.emit(cp)
 
     # ═══════════════════════════════════════════════════════════════
     # 选点 → 测距
@@ -771,6 +814,7 @@ class MainWindow(QMainWindow):
         result['method'] = "地平面"
         self._results.append(result)
         self._results_panel.add_result(point, result)
+        self._viewer.set_points(self._selected_points)
         self._update_result_card(result, point)
         self._right_status.setText("当前显示：测距结果")
         self._tabs.setCurrentWidget(self._results_panel)
@@ -847,6 +891,8 @@ class MainWindow(QMainWindow):
         self._tracking_frames.clear()
         self._tracking_active = False
         self._chart.clear()
+        self._zoom_factor = 1.0
+        self._input_zoom._input.setText("1.0")
         self._btn_start_track.setEnabled(False)
         self._btn_stop_track.setEnabled(False)
         self._lbl_track_status.setText("未启动")
@@ -1035,6 +1081,35 @@ class MainWindow(QMainWindow):
         if self._triangulator:
             self._triangulator.ground_elevation = self._ground_elevation
         self._update_status()
+
+    def _on_zoom_changed(self):
+        try:
+            self._zoom_factor = float(self._input_zoom._input.text())
+        except ValueError:
+            self._zoom_factor = 1.0
+        if self._zoom_factor <= 0:
+            self._zoom_factor = 1.0
+            self._input_zoom._input.setText("1.0")
+        self._sync_param_labels()
+
+    def _on_recalculate(self):
+        """用当前参数（地面高程、变焦倍数）重算全部已有测距结果"""
+        if not self._results:
+            self._status_label.setText("没有可重算的结果"); return
+        pose = self._get_current_pose()
+        if pose is None:
+            self._status_label.setText("缺少姿态数据，无法重算"); return
+        self._sync_camera_to_image()
+        for i, (pt, old) in enumerate(zip(self._selected_points, self._results)):
+            r = self._calculator.calculate_distance(pose, pt)
+            r['pixel_coords'] = pt
+            r['frame_idx'] = old.get('frame_idx', 0)
+            r['geometric_distance'] = r['horizontal_distance']
+            r['fused_distance'] = r['slant_distance']
+            r['method'] = old.get('method', '地平面')
+            self._results[i] = r
+        self._rebuild_results_table()
+        self._status_label.setText(f"已重算 {len(self._results)} 个结果 (变焦 {self._zoom_factor:.1f}×, AGL≈{self._pose.height - self._ground_elevation:.0f}m)")
 
     # ═══════════════════════════════════════════════════════════════
     # 视频跟踪

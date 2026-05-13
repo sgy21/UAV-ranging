@@ -5,7 +5,9 @@
       "Bash(powershell.exe -Command \"Get-ChildItem 'C:\\\\Users\\\\27695\\\\.trae-cn\\\\extensions\\\\' -Directory | Select-Object Name\")",
       "Bash(powershell.exe -Command \"Get-ChildItem 'C:\\\\Users\\\\27695\\\\.trae-cn\\\\extensions\\\\sst-dev.opencode-0.0.13-universal\\\\' | Select-Object Name\")",
       "Bash(git -C \"c:/Users/27695/Desktop/66\" add .)",
-      "Bash(git -C c:/Users/27695/Desktop/66 commit -m ' *)"
+      "Bash(git -C c:/Users/27695/Desktop/66 commit -m ' *)",
+      "Bash(git -C c:/Users/27695/Desktop/66 log --oneline -20)",
+      "Bash(git -C \"c:/Users/27695/Desktop/66\" log --oneline -10)"
     ]
   }
 }

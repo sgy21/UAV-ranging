@@ -1,5 +1,6 @@
 """核心测距模块单元测试"""
 import pytest
+import numpy as np
 from src.pose import PoseParser, DronePose
 from src.ranging import CameraParams, DistanceCalculator
 
@@ -207,9 +208,9 @@ class TestCameraScaling:
     def base(self):
         return CameraParams(fx=1200, fy=1200, cx=960, cy=540,
                             width=1920, height=1080,
-                            distortion=[0.1, -0.05, 0.001, 0.001, 0.0],
-                            extrinsic_rotation=[[1, 0, 0], [0, 0, 1], [0, -1, 0]],
-                            extrinsic_translation=[0, 0, -0.1])
+                            distortion=np.array([0.1, -0.05, 0.001, 0.001, 0.0], dtype=np.float32),
+                            extrinsic_rotation=np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float32),
+                            extrinsic_translation=np.array([0, 0, -0.1], dtype=np.float32))
 
     def test_noop_when_same_resolution(self, base):
         scaled = base.scale_to(1920, 1080)
@@ -250,4 +251,67 @@ class TestCameraScaling:
         assert scaled is not base
         # 修改返回值不影响原始
         scaled.fx = 999.0
+        assert base.fx == 1200.0
+
+
+class TestCameraZoom:
+    """CameraParams.with_zoom 单元测试"""
+
+    @pytest.fixture
+    def base(self):
+        return CameraParams(fx=1200, fy=1200, cx=960, cy=540,
+                            width=1920, height=1080,
+                            distortion=np.array([0.1, -0.05, 0.001, 0.001, 0.0], dtype=np.float32),
+                            extrinsic_rotation=np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=np.float32),
+                            extrinsic_translation=np.array([0, 0, -0.1], dtype=np.float32))
+
+    def test_noop_at_factor_one(self, base):
+        z = base.with_zoom(1.0)
+        assert z is base
+
+    def test_doubles_focal_lengths(self, base):
+        z = base.with_zoom(2.0)
+        assert z.fx == 2400.0
+        assert z.fy == 2400.0
+
+    def test_preserves_principal_point(self, base):
+        z = base.with_zoom(2.0)
+        assert z.cx == 960.0
+        assert z.cy == 540.0
+
+    def test_preserves_resolution(self, base):
+        z = base.with_zoom(3.0)
+        assert z.width == 1920
+        assert z.height == 1080
+
+    def test_preserves_distortion(self, base):
+        import numpy as np
+        z = base.with_zoom(1.5)
+        assert np.allclose(z.distortion, base.distortion)
+
+    def test_preserves_extrinsics(self, base):
+        import numpy as np
+        z = base.with_zoom(2.0)
+        assert np.allclose(z.extrinsic_rotation, base.extrinsic_rotation)
+        assert np.allclose(z.extrinsic_translation, base.extrinsic_translation)
+
+    def test_z2_changes_ray_angle(self, base):
+        """2× 变焦 → 等效 FOV 减半 → 同一像素对应角度更窄 → 斜距变化"""
+        from src.pose import DronePose
+        pose = DronePose.from_dict({"azimuth_angle": 0, "pitch_angle": -30, "height": 100})
+        calc_1x = DistanceCalculator(base)
+        calc_2x = DistanceCalculator(base.with_zoom(2.0))
+        r1 = calc_1x.calculate_distance(pose, (960, 600))
+        r2 = calc_2x.calculate_distance(pose, (960, 600))
+        assert r1["valid"] and r2["valid"]
+        # 2x 变焦：同一像素离光轴更近 → 射线更平 → 地面交点更远
+        assert r2["slant_distance"] > r1["slant_distance"]
+        # 两者差距应在 3%~15% 之间（物理上合理）
+        ratio = r2["slant_distance"] / r1["slant_distance"]
+        assert 1.03 < ratio < 1.15
+
+    def test_zoom_independent(self, base):
+        z = base.with_zoom(2.0)
+        assert z is not base
+        z.fx = 999.0
         assert base.fx == 1200.0

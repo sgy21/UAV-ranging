@@ -46,6 +46,25 @@ class CameraParams:
             extrinsic_translation=self.extrinsic_translation.copy(),
         )
 
+    def with_zoom(self, factor: float) -> "CameraParams":
+        """按变焦倍数缩放等效焦距 (仅 fx/fy, 不动 cx/cy)。
+        镜头变焦改变 FOV 但不改变主点位置。
+        factor=1.0 时返回 self，fx/fy=0 返回 self (占位参数)。
+        """
+        if factor == 1.0 or self.fx == 0:
+            return self
+        return CameraParams(
+            fx=self.fx * factor,
+            fy=self.fy * factor,
+            cx=self.cx,
+            cy=self.cy,
+            width=self.width,
+            height=self.height,
+            distortion=self.distortion.copy(),
+            extrinsic_rotation=self.extrinsic_rotation.copy(),
+            extrinsic_translation=self.extrinsic_translation.copy(),
+        )
+
     @classmethod
     def from_yaml(cls, file_path: str) -> "CameraParams":
         """从YAML配置加载相机参数"""

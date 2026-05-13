@@ -104,6 +104,12 @@ class PosePanel(QWidget):
     def current_pose(self):
         return self._pose
 
+    def set_pose(self, pose):
+        """直接设置当前姿态（用于工程加载恢复）"""
+        self._pose = pose
+        self._pose_sequence = [pose]
+        self._update_display()
+
     def pose_at_index(self, idx: int):
         """获取姿态序列中第 idx 帧的姿态"""
         if 0 <= idx < len(self._pose_sequence):
