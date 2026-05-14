@@ -35,10 +35,6 @@ class PosePanel(QWidget):
         form.addRow("滚转角 (°):", self._roll)
         self._height = QLabel("--")
         form.addRow("高度 (m):", self._height)
-        self._x_off = QLabel("--")
-        form.addRow("X脱靶量:", self._x_off)
-        self._y_off = QLabel("--")
-        form.addRow("Y脱靶量:", self._y_off)
         layout.addWidget(group)
 
         layout.addStretch()
@@ -98,8 +94,6 @@ class PosePanel(QWidget):
         self._pitch.setText(f"{self._pose.pitch_angle:.2f}")
         self._roll.setText(f"{self._pose.roll_angle:.2f}")
         self._height.setText(f"{self._pose.height:.2f}")
-        self._x_off.setText(f"{self._pose.x_offset:.2f}")
-        self._y_off.setText(f"{self._pose.y_offset:.2f}")
 
     def current_pose(self):
         return self._pose

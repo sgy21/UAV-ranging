@@ -1,8 +1,31 @@
 from dataclasses import dataclass
 
+
+@dataclass
+class ImagePose:
+    """图片测距用姿态 — 仅含测距必需的 4 个参数。
+
+    角度为吊舱/云台相对于无人机机体的姿态角（非无人机自身姿态）。
+    测距时假设无人机保持水平: R_world_drone = I。
+    """
+    azimuth_angle: float  # 吊舱方位角（°），绕机体 Z 轴，0=前，正=右偏
+    pitch_angle: float    # 吊舱俯仰角（°），绕机体 X 轴，0=水平，正=抬头，负=低头
+    roll_angle: float     # 吊舱滚转角（°），绕机体 Y 轴，0=水平，正=右倾
+    height: float         # 无人机离地高度 AGL (m)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ImagePose":
+        return cls(
+            azimuth_angle=data.get("azimuth_angle", 0.0),
+            pitch_angle=data.get("pitch_angle", 0.0),
+            roll_angle=data.get("roll_angle", 0.0),
+            height=data.get("height", 0.0),
+        )
+
+
 @dataclass
 class DronePose:
-    """吊舱云台角度 + 无人机高度
+    """视频测距用完整姿态 — 包含角速率和脱靶量，用于多帧跟踪和视差计算。
 
     角度为吊舱/云台相对于无人机机体的姿态角（非无人机自身姿态）。
     测距时假设无人机保持水平: R_world_drone = I。
@@ -18,8 +41,7 @@ class DronePose:
     height: float         # 无人机离地高度 AGL (m)
 
     @classmethod
-    def from_dict(cls, data: dict):
-        """从字典初始化姿态数据"""
+    def from_dict(cls, data: dict) -> "DronePose":
         return cls(
             azimuth_angle=data.get("azimuth_angle", 0.0),
             pitch_angle=data.get("pitch_angle", 0.0),
@@ -29,5 +51,5 @@ class DronePose:
             azimuth_rate=data.get("azimuth_rate", 0.0),
             pitch_rate=data.get("pitch_rate", 0.0),
             roll_rate=data.get("roll_rate", 0.0),
-            height=data.get("height", 0.0)
+            height=data.get("height", 0.0),
         )

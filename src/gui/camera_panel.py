@@ -1,7 +1,7 @@
 """相机参数编辑面板"""
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QDoubleSpinBox,
-    QSpinBox, QPushButton, QHBoxLayout, QGroupBox,
+    QSpinBox, QPushButton, QHBoxLayout, QGroupBox, QLabel,
     QFileDialog, QMessageBox,
 )
 from PySide6.QtCore import Signal
@@ -49,6 +49,10 @@ class CameraPanel(QWidget):
         self._height = QSpinBox()
         self._height.setRange(1, 8192); self._height.setValue(1080)
         intrinsic_form.addRow("高度:", self._height)
+
+        hint = QLabel("提示：宽高为基准分辨率，实际缩放由图像尺寸自动计算")
+        hint.setStyleSheet("font-size: 11px; color: #888; padding-top: 2px;")
+        intrinsic_form.addRow(hint)
 
         layout.addWidget(intrinsic_group)
 

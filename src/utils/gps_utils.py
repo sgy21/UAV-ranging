@@ -29,12 +29,13 @@ def calculate_reference_distances(
     camera_gps: GeodeticCoord,
     point_gps: GeodeticCoord,
     pose_height: float,
+    ground_elevation: float = 0.0,
 ) -> dict:
     """
-    计算两种 GPS 参考距离
+    计算两种 GPS 参考斜距
 
-    方案1 — 纯GPS: 水平用 haversine, 垂直用 GPS 高度差
-    方案2 — 混合:  水平用 haversine, 垂直用飞控姿态高度 (pose.height)
+    方案1 — 纯GPS:  水平用 haversine, 垂直用 GPS 高度差
+    方案2 — 混合:   水平用 haversine, 垂直用 AGL (pose.height - ground_elevation)
     """
     horiz = haversine_distance(
         camera_gps.latitude, camera_gps.longitude,
@@ -42,7 +43,8 @@ def calculate_reference_distances(
     )
     vert_gps = abs(camera_gps.altitude - point_gps.altitude)
     slant_gps = math.sqrt(horiz ** 2 + vert_gps ** 2)
-    slant_mixed = math.sqrt(horiz ** 2 + pose_height ** 2)
+    agl = pose_height - ground_elevation
+    slant_mixed = math.sqrt(horiz ** 2 + agl ** 2)
 
     return {
         "horizontal_distance": round(horiz, 2),

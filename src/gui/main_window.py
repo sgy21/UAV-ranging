@@ -8,15 +8,18 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QStatusBar, QLabel,
     QVBoxLayout, QWidget, QHBoxLayout, QLineEdit,
     QSlider, QPushButton, QScrollArea, QFrame, QSizePolicy,
+    QInputDialog, QListWidget, QAbstractItemView,
+    QDialog, QFormLayout, QDialogButtonBox, QMenu,
 )
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QKeySequence, QDoubleValidator
+from PySide6.QtGui import QAction, QKeySequence, QDoubleValidator, QFont
 import cv2
 import numpy as np
 
 from src.pose import DronePose
 from src.ranging import CameraParams, DistanceCalculator, ErrorEvaluator
 from src.utils.gps_utils import GeodeticCoord, calculate_reference_distances
+from src.utils.calibration import CalibrationManager
 from src.gui.image_viewer import ImageViewer
 from src.gui.results_panel import ResultsPanel
 from src.gui.camera_panel import CameraPanel
@@ -27,6 +30,67 @@ from src.tracking import PointTracker
 from src.ranging.triangulator import MultiViewTriangulator
 
 LEFT_WIDTH = 280
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+class CalibPointDialog(QDialog):
+    """标定点新增/编辑弹窗 — 一次性填入全部字段"""
+
+    def __init__(self, parent=None, edit_name="", lat=0.0, lon=0.0, alt=0.0, desc=""):
+        super().__init__(parent)
+        self.setWindowTitle("编辑标定点" if edit_name else "新增标定点")
+        self.setMinimumWidth(320)
+
+        form = QFormLayout(self)
+
+        self._name_edit = QLineEdit(edit_name)
+        self._name_edit.setPlaceholderText("如 GCP-1")
+        form.addRow("名称:", self._name_edit)
+
+        self._lat_edit = QLineEdit(str(lat) if lat else "")
+        self._lat_edit.setPlaceholderText("-90 ~ 90")
+        self._lat_edit.setValidator(QDoubleValidator(-90, 90, 8))
+        form.addRow("纬度 (°):", self._lat_edit)
+
+        self._lon_edit = QLineEdit(str(lon) if lon else "")
+        self._lon_edit.setPlaceholderText("-180 ~ 180")
+        self._lon_edit.setValidator(QDoubleValidator(-180, 180, 8))
+        form.addRow("经度 (°):", self._lon_edit)
+
+        self._alt_edit = QLineEdit(str(alt) if alt else "")
+        self._alt_edit.setPlaceholderText("海拔 (m)")
+        self._alt_edit.setValidator(QDoubleValidator(-1000, 10000, 3))
+        form.addRow("海拔 (m):", self._alt_edit)
+
+        self._desc_edit = QLineEdit(desc)
+        self._desc_edit.setPlaceholderText("可选，如跑道东南角")
+        form.addRow("描述:", self._desc_edit)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self._on_accept)
+        btns.rejected.connect(self.reject)
+        form.addRow(btns)
+
+    def _on_accept(self):
+        name = self._name_edit.text().strip()
+        if not name:
+            QMessageBox.warning(self, "错误", "名称不能为空")
+            return
+        try:
+            lat = float(self._lat_edit.text())
+            lon = float(self._lon_edit.text())
+            alt = float(self._alt_edit.text())
+        except ValueError:
+            QMessageBox.warning(self, "错误", "经纬高必须为数字")
+            return
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            QMessageBox.warning(self, "错误", "经纬度超出范围")
+            return
+        self._result = (name, lat, lon, alt, self._desc_edit.text().strip())
+        self.accept()
+
+    def get_result(self):
+        return getattr(self, "_result", None)
 
 
 class MainWindow(QMainWindow):
@@ -62,6 +126,7 @@ class MainWindow(QMainWindow):
 
         self._camera_gps: GeodeticCoord | None = None
         self._selected_row: int = -1
+        self._calib_mgr = CalibrationManager(PROJECT_ROOT / "config" / "calibration_points.json")
 
         self._setup_ui()
         self._load_default_config()
@@ -109,7 +174,15 @@ class MainWindow(QMainWindow):
         self._btn_mode_toggle.toggled.connect(self._on_mode_toggled)
         mb_layout.addWidget(self._lbl_mode)
         mb_layout.addWidget(self._btn_mode_toggle)
+
+        self._hover_label = QLabel("")
+        self._hover_label.setStyleSheet("font-size: 11px; color: #888; padding-left: 8px;")
+        mb_layout.addWidget(self._hover_label)
+
+        self._btn_reset_zoom = QPushButton("适应窗口")
+        self._btn_reset_zoom.setProperty("btn", "secondary")
         mb_layout.addStretch()
+        mb_layout.addWidget(self._btn_reset_zoom)
         right_layout.addWidget(mode_bar)
 
         # 图像显示区 (含视频控制条)
@@ -119,6 +192,7 @@ class MainWindow(QMainWindow):
         ia_layout.setSpacing(0)
         self._viewer = ImageViewer()
         ia_layout.addWidget(self._viewer, stretch=1)
+        self._btn_reset_zoom.clicked.connect(self._viewer.reset_zoom)
 
         # 视频控制条
         self._video_controls = QWidget()
@@ -141,6 +215,7 @@ class MainWindow(QMainWindow):
         self._results_panel = ResultsPanel()
         self._camera_panel = CameraPanel()
         self._pose_panel = PosePanel()
+        self._refresh_calib_names()
         self._tabs.addTab(self._results_panel, "测距结果")
         self._tabs.addTab(self._camera_panel, "相机参数")
         self._tabs.addTab(self._pose_panel, "姿态数据")
@@ -185,9 +260,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._card_file_ops())
         layout.addWidget(self._card_params())
         layout.addWidget(self._card_gps_ref())
+        layout.addWidget(self._card_calibration())
         layout.addWidget(self._card_results())
         layout.addWidget(self._card_tracking())
-        layout.addWidget(self._card_preview())
         layout.addStretch()
 
         scroll.setWidget(container)
@@ -322,6 +397,35 @@ class MainWindow(QMainWindow):
         w._input = le
         return w
 
+    def _card_calibration(self) -> QFrame:
+        layout, card = self._make_card("标定点")
+
+        self._calib_list = QListWidget()
+        self._calib_list.setMaximumHeight(80)
+        self._calib_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._calib_list.customContextMenuRequested.connect(self._on_calib_context_menu)
+        self._calib_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._calib_list.itemDoubleClicked.connect(self._on_calib_double_clicked)
+        layout.addWidget(self._calib_list)
+
+        btn_row = QHBoxLayout()
+        add_btn = QPushButton("+ 新增")
+        add_btn.setProperty("btn", "secondary")
+        add_btn.clicked.connect(self._on_add_calibration_point)
+        del_btn = QPushButton("× 删除")
+        del_btn.setProperty("btn", "secondary")
+        del_btn.clicked.connect(self._on_del_calibration_point)
+        btn_row.addWidget(add_btn)
+        btn_row.addWidget(del_btn)
+        layout.addLayout(btn_row)
+
+        self._refresh_calib_list()
+        return card
+
+    def _refresh_calib_names(self):
+        names = [cp.name for cp in self._calib_mgr.points]
+        self._results_panel.set_calib_names(names)
+
     def _card_results(self) -> QFrame:
         layout, card = self._make_card("结果信息")
         self._lbl_point = QLabel("像素坐标: —")
@@ -357,15 +461,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._btn_start_track)
         layout.addWidget(self._btn_stop_track)
         layout.addWidget(self._lbl_track_status)
-        return card
-
-    def _card_preview(self) -> QFrame:
-        layout, card = self._make_card("辅助预览")
-        hint = QLabel("加载后将显示预览缩略图")
-        hint.setProperty("role", "hint")
-        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint.setMinimumHeight(80)
-        layout.addWidget(hint)
         return card
 
     # ═══════════════════════════════════════════════════════════════
@@ -411,6 +506,8 @@ class MainWindow(QMainWindow):
         self._results_panel.export_requested.connect(self._export_csv)
         self._results_panel.row_selected.connect(self._on_table_row_selected)
         self._results_panel.remove_row_requested.connect(self._on_remove_row)
+        self._results_panel.associate_calib_requested.connect(self._on_associate_calib)
+        self._btn_mode_toggle.setEnabled(False)
 
     def _on_mode_toggled(self, checked: bool):
         self._viewer.set_selection_mode(checked)
@@ -463,6 +560,13 @@ class MainWindow(QMainWindow):
         if self._triangulator is not None:
             self._triangulator = MultiViewTriangulator(self._active_camera, self._ground_elevation)
         self._sync_param_labels()
+        self._update_selection_mode_state()
+
+    def _update_selection_mode_state(self):
+        can = self._calculator is not None and self._pose is not None
+        self._btn_mode_toggle.setEnabled(can)
+        if not can and self._btn_mode_toggle.isChecked():
+            self._btn_mode_toggle.setChecked(False)
 
     # ═══════════════════════════════════════════════════════════════
     # 文件操作 (不变)
@@ -470,7 +574,7 @@ class MainWindow(QMainWindow):
 
     def _open_image(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开图片", "",
+            self, "打开图片", "data/picture",
             "图片文件 (*.jpg *.jpeg *.png *.bmp *.webp *.tiff *.tif);;所有文件 (*)")
         if not path: return
         img = cv2.imread(path)
@@ -485,9 +589,58 @@ class MainWindow(QMainWindow):
         self._current_frame = img.copy()
         self._viewer.load_image(img)
         self._sync_camera_to_image()
+        self._try_load_param_file(path)
         self._right_status.setText("当前显示：图像预览")
         self._update_status()
         self._tabs.setCurrentWidget(self._results_panel)
+
+    def _try_load_param_file(self, media_path: str):
+        """自动加载与图片同名的 JSON 参数文件 (姿态 + 参数 + GPS 可选)
+        
+        查找顺序: ① 图片同目录的同名 .json  →  ② data/json/ 下同 stem 的 .json
+        """
+        json_path = Path(media_path).with_suffix('.json')
+        if not json_path.exists():
+            alt = PROJECT_ROOT / "data" / "json" / (Path(media_path).stem + ".json")
+            if alt.exists():
+                json_path = alt
+            else:
+                return
+        try:
+            with open(json_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception:
+            return
+
+        # 姿态
+        pose_data = data.get("姿态")
+        if pose_data:
+            self._pose = DronePose.from_dict(pose_data)
+            self._pose_panel.set_pose(self._pose)
+            self._update_selection_mode_state()
+
+        # 参数
+        params = data.get("参数", {})
+        zoom = params.get("变焦倍数")
+        if zoom is not None:
+            self._input_zoom._input.setText(str(float(zoom)))
+        ground = params.get("地面高程")
+        if ground is not None:
+            self._input_ground_elev._input.setText(str(float(ground)))
+
+        # GPS (可选)
+        gps = data.get("相机GPS")
+        if gps:
+            lat = gps.get("纬度", gps.get("latitude", 0))
+            lon = gps.get("经度", gps.get("longitude", 0))
+            alt = gps.get("海拔", gps.get("altitude", 0))
+            if alt == 0 and pose_data:
+                alt = pose_data.get("height", 0)
+            self._gps_cam_lat._input.setText(str(lat))
+            self._gps_cam_lon._input.setText(str(lon))
+            self._gps_cam_alt._input.setText(str(alt))
+
+        self._status_label.setText(f"已自动加载参数: {json_path.name}")
 
     def _open_video(self):
         path, _ = QFileDialog.getOpenFileName(self, "打开视频", "data", "视频 (*.mp4 *.avi *.mov *.mkv)")
@@ -549,14 +702,37 @@ class MainWindow(QMainWindow):
         if not self._results:
             QMessageBox.information(self, "提示", "没有可保存的测距结果")
             return
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        # 基于源图片名生成 resultN 命名
+        if self._image_path:
+            stem = Path(self._image_path).stem
+            base_name = f"result{stem}"
+        else:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            base_name = ts
+
+        # 确认弹窗
+        lines = [f"  #{i+1}  ({pt[0]}, {pt[1]})  斜距 {r.get('slant_distance', 0):.1f}m"
+                 for i, (pt, r) in enumerate(zip(self._selected_points, self._results))]
+        msg = "将保存当前全部结果：\n\n" + "\n".join(lines[:10])
+        if len(lines) > 10:
+            msg += f"\n  ... 共 {len(lines)} 个点"
+        msg += f"\n\n地面高程: {self._ground_elevation:.1f}m | 变焦: {self._zoom_factor:.1f}×"
+        msg += f"\n\n文件名: {base_name}.json  +  {base_name}.png"
+        msg += "\n\n确认保存？"
+        reply = QMessageBox.question(self, "确认保存", msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
         json_dir = Path("output/results")
         img_dir = Path("output/images")
         json_dir.mkdir(parents=True, exist_ok=True)
         img_dir.mkdir(parents=True, exist_ok=True)
 
-        json_path = json_dir / f"{ts}.json"
-        img_path = img_dir / f"{ts}.png"
+        json_path = json_dir / f"{base_name}.json"
+        img_path = img_dir / f"{base_name}.png"
 
         # 保存标注图片
         try:
@@ -567,46 +743,41 @@ class MainWindow(QMainWindow):
             return
 
         project = {
-            "meta": {
-                "version": "1.2",
-                "saved_at": datetime.now().isoformat(),
-                "image_file": str(img_path),
+            "version": "1.4",
+            "来源": self._image_path or self._video_path,
+            "标注图": str(img_path),
+            "参数": {
+                "变焦倍数": self._zoom_factor,
+                "地面高程": self._ground_elevation,
             },
-            "input": {
-                "source": self._image_path or self._video_path,
-                "camera": self._camera_to_dict(),
-                "pose": self._pose_to_dict(self._pose) if self._pose else None,
-                "params": {
-                    "变焦倍数": self._zoom_factor,
-                    "地面高程": self._ground_elevation,
-                },
-                "points": [
-                    {"像素X": pt[0], "像素Y": pt[1]}
-                    for pt in self._selected_points
-                ],
-            },
-            "output": {
-                "results": [
-                    {
-                        "像素X": res.get("pixel_coords", (0,0))[0],
-                        "像素Y": res.get("pixel_coords", (0,0))[1],
-                        "斜距": res.get("slant_distance", 0),
-                        "水平距离": res.get("horizontal_distance", 0),
-                        "高度差": res.get("height_diff", 0),
-                        "世界X": res.get("target_world_coords", (0,0,0))[0],
-                        "世界Y": res.get("target_world_coords", (0,0,0))[1],
-                        "世界Z": res.get("target_world_coords", (0,0,0))[2],
-                        "不确定度": res.get("uncertainty", 0),
-                        "方法": res.get("method", "地平面"),
-                    }
-                    for res in self._results
-                ]
-            },
+            "姿态": self._pose_to_dict(self._pose) if self._pose else None,
+            "相机GPS": {
+                "纬度": self._camera_gps.latitude,
+                "经度": self._camera_gps.longitude,
+                "海拔": self._camera_gps.altitude,
+            } if self._camera_gps else None,
+            "选点": [
+                {"像素X": pt[0], "像素Y": pt[1]}
+                for pt in self._selected_points
+            ],
+            "结果": [
+                {
+                    "斜距": res.get("slant_distance", 0),
+                    "水平距离": res.get("horizontal_distance", 0),
+                    "高度差": res.get("height_diff", 0),
+                    "参考_GPS": res.get("ref_dist_gps"),
+                    "参考_混合": res.get("ref_dist_mixed"),
+                    "绝误(m)": res.get("abs_error"),
+                    "相误(%)": res.get("rel_error_pct"),
+                    "gps": self._results_panel.get_row_gps(i),
+                }
+                for i, res in enumerate(self._results)
+            ],
         }
         try:
             with open(json_path, 'w', encoding='utf-8') as f:
                 json.dump(project, f, ensure_ascii=False, indent=2)
-            self._status_label.setText(f"结果已保存: {json_path.name}  +  {img_path.name}")
+            self._status_label.setText(f"结果已保存: {base_name}.json  +  {base_name}.png")
         except Exception as e:
             QMessageBox.warning(self, "错误", f"保存失败: {e}")
 
@@ -620,19 +791,24 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "错误", f"读取失败: {e}")
             return
 
-        meta = proj.get("meta", {})
-        inp = proj.get("input", {})
+        ver = proj.get("version", (proj.get("meta", {}) or {}).get("version", ""))
+        is_v13 = ver in ("1.3", "1.4")
 
-        # 确定图片来源：优先原始图 → 标注图(相对路径) → 警告
-        src_path = inp.get("source", "")
-        img_file = meta.get("image_file", "")
+        def _g(key, old_in=None, old_out=None):
+            if is_v13:
+                return proj.get(key)
+            if old_out:
+                return proj.get("output", {}).get(old_out)
+            return proj.get("input", {}).get(old_in or key)
+
+        src_path = _g("来源", "source")
+        img_file = _g("标注图") or (proj.get("meta", {}) or {}).get("image_file", "")
         loaded = False
         if src_path and Path(src_path).exists():
             img = cv2.imread(src_path)
             if img is not None:
                 loaded = True
         if not loaded and img_file:
-            # 相对路径 → 从项目根目录解析
             img_path = Path(img_file)
             if not img_path.is_absolute():
                 img_path = Path.cwd() / img_path
@@ -650,30 +826,31 @@ class MainWindow(QMainWindow):
         self._is_video_mode = False
         self._video_controls.setVisible(False)
         self._stop_video_worker()
-        self._clear_all()
+        self._clear_points()
         self._current_frame = img.copy()
         self._viewer.load_image(img)
         self._sync_camera_to_image()
 
         # 恢复姿态
-        pose_data = inp.get("pose")
+        pose_data = _g("姿态", "pose")
         if pose_data:
             self._pose = DronePose.from_dict(pose_data)
             self._pose_panel.set_pose(self._pose)
-        else:
+            self._update_selection_mode_state()
+        elif not is_v13:
             pose_path = proj.get("pose", {}).get("path", "")
             if pose_path and Path(pose_path).exists():
                 self._open_pose_at(pose_path)
 
         # 恢复参数
-        params = inp.get("params", {})
+        params = _g("参数", "params") or {}
         self._ground_elevation = float(params.get("地面高程", 0))
         self._input_ground_elev._input.setText(str(self._ground_elevation))
         self._zoom_factor = float(params.get("变焦倍数", 1.0))
         self._input_zoom._input.setText(str(self._zoom_factor))
 
-        # 恢复相机 — 保存的是 base 参数，变焦由 params 单独管理
-        cam_data = inp.get("camera")
+        # 恢复相机
+        cam_data = _g("相机", "camera")
         if cam_data and self._base_camera:
             self._base_camera = CameraParams(
                 fx=float(cam_data["fx"]), fy=float(cam_data["fy"]),
@@ -687,8 +864,28 @@ class MainWindow(QMainWindow):
             self._camera_panel.load_from_config(self._base_camera)
         self._sync_camera_to_image()
 
+        # 恢复相机 GPS
+        cam_gps = _g("相机GPS", "camera_gps")
+        if cam_gps:
+            from src.utils.gps_utils import GeodeticCoord
+            lat = cam_gps.get("纬度", cam_gps.get("latitude", 0))
+            lon = cam_gps.get("经度", cam_gps.get("longitude", 0))
+            alt = cam_gps.get("海拔", cam_gps.get("altitude", 0))
+            if alt == 0 and self._pose:
+                alt = self._pose.height
+            self._gps_cam_lat._input.setText(str(lat))
+            self._gps_cam_lon._input.setText(str(lon))
+            self._gps_cam_alt._input.setText(str(alt))
+            self._camera_gps = GeodeticCoord(latitude=lat, longitude=lon, altitude=alt)
+        else:
+            self._gps_cam_lat._input.clear()
+            self._gps_cam_lon._input.clear()
+            self._gps_cam_alt._input.clear()
+            self._camera_gps = None
+
         # 恢复选点 → 重算
-        points = inp.get("points", [])
+        points = _g("选点", "points") or []
+        results_list = _g("结果", old_out="results") or []
         self._selected_points.clear(); self._results.clear(); self._results_panel.clear()
         for pt_data in points:
             px = int(pt_data.get("像素X", pt_data.get("pixel_x", 0)))
@@ -706,10 +903,8 @@ class MainWindow(QMainWindow):
                 self._results.append(r)
                 self._results_panel.add_result(pt, r)
             else:
-                # 无姿态/计算器时用保存值展示
-                outs = proj.get("output", {}).get("results", [])
                 pt_idx = len(self._results)
-                saved = outs[pt_idx] if pt_idx < len(outs) else {}
+                saved = results_list[pt_idx] if pt_idx < len(results_list) else {}
                 wc = (saved.get("世界X", 0), saved.get("世界Y", 0), saved.get("世界Z", 0))
                 r = {
                     'pixel_coords': pt, 'frame_idx': 0,
@@ -722,12 +917,36 @@ class MainWindow(QMainWindow):
                     'geometric_distance': saved.get("水平距离", 0),
                     'fused_distance': saved.get("斜距", 0),
                     'valid': True,
+                    'ref_dist_gps': saved.get("参考_GPS") or saved.get("真实距离_GPS"),
+                    'ref_dist_mixed': saved.get("参考_混合") or saved.get("真实距离_混合"),
+                    'abs_error': saved.get("绝误(m)") or saved.get("绝误") or saved.get("绝对误差"),
+                    'rel_error_pct': saved.get("相误(%)") or saved.get("相误") or saved.get("相对误差_pct"),
                 }
                 self._results.append(r)
                 self._results_panel.add_result(pt, r)
 
         self._viewer.set_points(self._selected_points)
         self._rebuild_results_table()
+
+        # 恢复选点 GPS
+        for i, r in enumerate(results_list):
+            pt_gps = r.get("gps")
+            if pt_gps and i < len(self._results):
+                error_data = self._calc_gps_error(i, pt_gps)
+                if error_data is None:
+                    error_data = {
+                        "ref_dist_gps": r.get("真实距离_GPS"),
+                        "ref_dist_mixed": r.get("真实距离_混合"),
+                        "abs_error": r.get("绝对误差"),
+                        "rel_error_pct": r.get("相对误差_pct"),
+                    }
+                self._results_panel.set_row_gps(i, pt_gps, error_data)
+                self._results[i]["ref_dist_gps"] = error_data.get("ref_dist_gps")
+                self._results[i]["ref_dist_mixed"] = error_data.get("ref_dist_mixed")
+                self._results[i]["abs_error"] = error_data.get("abs_error")
+                self._results[i]["rel_error_pct"] = error_data.get("rel_error_pct")
+                self._results[i]["_point_gps"] = pt_gps
+
         self._right_status.setText("当前显示：测距结果")
         self._update_status()
         self._tabs.setCurrentWidget(self._results_panel)
@@ -883,6 +1102,24 @@ class MainWindow(QMainWindow):
                 self._update_result_card(self._results[row], self._selected_points[row])
         self._load_point_gps_for_row(row)
 
+    def _clear_points(self):
+        """轻量清理：选点 + 结果 + 视图，保留参数配置和相机 GPS"""
+        self._selected_points.clear(); self._results.clear()
+        self._results_panel.clear(); self._viewer.clear_points()
+        self._viewer.clear_tracked_positions()
+        self._trackers.clear()
+        self._tracking_frames.clear()
+        self._tracking_active = False
+        self._chart.clear()
+        self._btn_start_track.setEnabled(False)
+        self._btn_stop_track.setEnabled(False)
+        self._lbl_track_status.setText("未启动")
+        self._lbl_track_status.setStyleSheet("font-size: 12px; color: #888;")
+        self._selected_row = -1
+        self._clear_point_gps_fields()
+        self._right_status.setText("当前显示：图像预览")
+        self._update_status()
+
     def _clear_all(self):
         self._selected_points.clear(); self._results.clear()
         self._results_panel.clear(); self._viewer.clear_points()
@@ -917,9 +1154,25 @@ class MainWindow(QMainWindow):
         lon = self._parse_float(self._gps_cam_lon._input)
         alt = self._parse_float(self._gps_cam_alt._input)
         if lat is not None and lon is not None and alt is not None:
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                return
             self._camera_gps = GeodeticCoord(latitude=lat, longitude=lon, altitude=alt)
         else:
             self._camera_gps = None
+        self._on_camera_gps_error_clear()
+
+    def _on_camera_gps_error_clear(self):
+        cleared = 0
+        for r in self._results:
+            if r.get("abs_error") is not None:
+                r["ref_dist_gps"] = None
+                r["ref_dist_mixed"] = None
+                r["abs_error"] = None
+                r["rel_error_pct"] = None
+                cleared += 1
+        if cleared:
+            self._rebuild_results_table()
+            self._status_label.setText(f"相机 GPS 已变更 — {cleared} 个点的误差已清空，请重新标定选点 GPS")
 
     def _load_point_gps_for_row(self, row: int):
         """选中行时加载该行的 GPS 数据到输入框"""
@@ -946,6 +1199,8 @@ class MainWindow(QMainWindow):
         alt = self._parse_float(self._gps_pt_alt._input)
         if lat is None or lon is None or alt is None:
             self._status_label.setText("请输入完整的选点 GPS (纬度/经度/高度)"); return
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            self._status_label.setText("经纬度超出范围 (纬度: -90~90, 经度: -180~180)"); return
 
         point_gps = {"latitude": lat, "longitude": lon, "altitude": alt}
         error_data = self._calc_gps_error(row, point_gps)
@@ -959,6 +1214,104 @@ class MainWindow(QMainWindow):
         self._status_label.setText(f"选点 {row + 1} GPS 已保存" + (
             f" | 绝误: {error_data['abs_error']:+.2f}m" if error_data else ""))
 
+    # ── 标定点管理 ──────────────────────────────────────────
+
+    def _refresh_calib_list(self):
+        self._calib_list.clear()
+        for cp in self._calib_mgr.points:
+            desc = f"  ({cp.description})" if cp.description else ""
+            self._calib_list.addItem(f"{cp.name}{desc}")
+
+    def _on_calib_double_clicked(self, item):
+        name = item.text().split("  (")[0]
+        cp = self._calib_mgr.find(name)
+        if cp:
+            self._gps_pt_lat._input.setText(str(cp.latitude))
+            self._gps_pt_lon._input.setText(str(cp.longitude))
+            self._gps_pt_alt._input.setText(str(cp.altitude))
+            self._status_label.setText(f"标定点 {name} GPS 已填入，点击「保存选点GPS」应用")
+
+    def _on_add_calibration_point(self):
+        dlg = CalibPointDialog(self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            result = dlg.get_result()
+            if not result:
+                return
+            name, lat, lon, alt, desc = result
+            if self._calib_mgr.find(name):
+                QMessageBox.warning(self, "错误", f"标定点 {name} 已存在")
+                return
+            self._calib_mgr.add(name, lat, lon, alt, desc)
+            self._refresh_calib_list()
+            self._refresh_calib_names()
+            self._status_label.setText(f"标定点 {name} 已添加")
+
+    def _on_calib_context_menu(self, pos):
+        item = self._calib_list.itemAt(pos)
+        if not item:
+            return
+        name = item.text().split("  (")[0]
+        menu = QMenu(self)
+        act_edit = QAction("编辑标定点", self)
+        act_edit.triggered.connect(lambda: self._on_edit_calibration_point(name))
+        menu.addAction(act_edit)
+        act_del = QAction("删除标定点", self)
+        act_del.triggered.connect(lambda: self._on_del_calibration_point())
+        menu.addAction(act_del)
+        menu.exec(self._calib_list.viewport().mapToGlobal(pos))
+
+    def _on_edit_calibration_point(self, name: str):
+        cp = self._calib_mgr.find(name)
+        if not cp:
+            return
+        dlg = CalibPointDialog(self, edit_name=cp.name, lat=cp.latitude,
+                               lon=cp.longitude, alt=cp.altitude, desc=cp.description)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            result = dlg.get_result()
+            if not result:
+                return
+            new_name, lat, lon, alt, desc = result
+            if new_name != name:
+                if self._calib_mgr.find(new_name):
+                    QMessageBox.warning(self, "错误", f"标定点 {new_name} 已存在")
+                    return
+                self._calib_mgr.remove(name)
+                self._calib_mgr.add(new_name, lat, lon, alt, desc)
+            else:
+                self._calib_mgr.update(name, latitude=lat, longitude=lon, altitude=alt, description=desc)
+            self._refresh_calib_list()
+            self._refresh_calib_names()
+            self._status_label.setText(f"标定点 {new_name} 已更新")
+
+    def _on_del_calibration_point(self):
+        item = self._calib_list.currentItem()
+        if not item:
+            QMessageBox.information(self, "提示", "请先选择要删除的标定点")
+            return
+        name = item.text().split("  (")[0]
+        self._calib_mgr.remove(name)
+        self._refresh_calib_list()
+        self._refresh_calib_names()
+        self._status_label.setText(f"标定点 {name} 已删除")
+
+    def _on_associate_calib(self, row: int, name: str):
+        """右键菜单关联标定点 → 自动填入 GPS 并计算误差"""
+        cp = self._calib_mgr.find(name)
+        if not cp:
+            return
+        point_gps = cp.as_gps_dict()
+        error_data = self._calc_gps_error(row, point_gps)
+        self._results_panel.set_row_gps(row, point_gps, error_data)
+        if row < len(self._results):
+            self._results[row]["ref_dist_gps"] = error_data.get("ref_dist_gps")
+            self._results[row]["ref_dist_mixed"] = error_data.get("ref_dist_mixed")
+            self._results[row]["abs_error"] = error_data.get("abs_error")
+            self._results[row]["rel_error_pct"] = error_data.get("rel_error_pct")
+            self._results[row]["_point_gps"] = point_gps
+            self._update_result_card(self._results[row], self._selected_points[row])
+        self._status_label.setText(f"第 {row + 1} 点已关联标定点 {name}" + (
+            f" | 绝误: {error_data['abs_error']:+.2f}m" if error_data else ""))
+
     def _calc_gps_error(self, row: int, point_gps: dict) -> dict | None:
         """计算 GPS 参考距离与误差；任一 GPS 缺失则返回 None"""
         if self._camera_gps is None or not self._camera_gps.is_valid():
@@ -969,7 +1322,7 @@ class MainWindow(QMainWindow):
             return None
 
         pt_coord = GeodeticCoord(**point_gps)
-        ref = calculate_reference_distances(self._camera_gps, pt_coord, self._pose.height)
+        ref = calculate_reference_distances(self._camera_gps, pt_coord, self._pose.height, self._ground_elevation)
 
         result = self._results[row]
         slant = result.get("slant_distance", 0)
@@ -1006,6 +1359,7 @@ class MainWindow(QMainWindow):
             "ref_dist_mixed": r.get("ref_dist_mixed"),
             "abs_error": r.get("abs_error"),
             "rel_error_pct": r.get("rel_error_pct"),
+            "_point_gps": r.get("_point_gps") or self._results_panel.get_row_gps(idx - 1),
         }
 
     def _get_current_pose(self):
@@ -1040,13 +1394,15 @@ class MainWindow(QMainWindow):
             self._status_label.setText(" | ".join(parts))
 
     def _on_hover_moved(self, x: int, y: int):
-        if not self._calculator or not self._pose: return
+        if not self._calculator or not self._pose:
+            self._hover_label.setText("")
+            return
         r = self._calculator.calculate_distance(self._pose, (x, y))
         if r.get("valid"):
-            self._status_label.setText(
+            self._hover_label.setText(
                 f"预览 ({x},{y}): 斜距≈{r['slant_distance']:.1f}m ±{r.get('uncertainty',0):.1f}m")
         else:
-            self._status_label.setText(f"预览 ({x},{y}): 无地面交点")
+            self._hover_label.setText(f"预览 ({x},{y}): 无地面交点")
 
     # ═══════════════════════════════════════════════════════════════
     # 相机变更 (不变)
@@ -1064,12 +1420,26 @@ class MainWindow(QMainWindow):
             r['pixel_coords'] = pt; r['frame_idx'] = old.get('frame_idx', 0)
             r['geometric_distance'] = r['horizontal_distance']
             r['fused_distance'] = r['slant_distance']
+            saved_gps = self._results_panel.get_row_gps(i)
+            if saved_gps:
+                r['_point_gps'] = saved_gps
             self._results[i] = r
         self._rebuild_results_table()
+        for i in range(len(self._results)):
+            pt_gps = self._results_panel.get_row_gps(i)
+            if pt_gps and self._camera_gps:
+                error_data = self._calc_gps_error(i, pt_gps)
+                self._results_panel.set_row_gps(i, pt_gps, error_data)
+                self._results[i]["ref_dist_gps"] = error_data.get("ref_dist_gps")
+                self._results[i]["ref_dist_mixed"] = error_data.get("ref_dist_mixed")
+                self._results[i]["abs_error"] = error_data.get("abs_error")
+                self._results[i]["rel_error_pct"] = error_data.get("rel_error_pct")
+                self._results[i]["_point_gps"] = pt_gps
         self._status_label.setText(f"相机参数已更新 — {len(self._results)} 个结果已重算")
 
     def _on_pose_changed(self, pose):
         self._pose = pose; self._update_status()
+        self._update_selection_mode_state()
 
     def _on_ground_elevation_changed(self):
         try:
@@ -1107,8 +1477,23 @@ class MainWindow(QMainWindow):
             r['geometric_distance'] = r['horizontal_distance']
             r['fused_distance'] = r['slant_distance']
             r['method'] = old.get('method', '地平面')
+            # 保留 GPS 数据
+            saved_gps = self._results_panel.get_row_gps(i)
+            if saved_gps:
+                r['_point_gps'] = saved_gps
             self._results[i] = r
         self._rebuild_results_table()
+        # 重算所有已标定 GPS 的点的误差
+        for i in range(len(self._results)):
+            pt_gps = self._results_panel.get_row_gps(i)
+            if pt_gps and self._camera_gps:
+                error_data = self._calc_gps_error(i, pt_gps)
+                self._results_panel.set_row_gps(i, pt_gps, error_data)
+                self._results[i]["ref_dist_gps"] = error_data.get("ref_dist_gps")
+                self._results[i]["ref_dist_mixed"] = error_data.get("ref_dist_mixed")
+                self._results[i]["abs_error"] = error_data.get("abs_error")
+                self._results[i]["rel_error_pct"] = error_data.get("rel_error_pct")
+                self._results[i]["_point_gps"] = pt_gps
         self._status_label.setText(f"已重算 {len(self._results)} 个结果 (变焦 {self._zoom_factor:.1f}×, AGL≈{self._pose.height - self._ground_elevation:.0f}m)")
 
     # ═══════════════════════════════════════════════════════════════

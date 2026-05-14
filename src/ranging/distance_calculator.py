@@ -21,7 +21,7 @@
 旋转顺序 (ZXY 内旋): Rz(azimuth) @ Rx(pitch) @ Ry(roll)
 """
 
-from src.pose.pose_model import DronePose
+from src.pose.pose_model import ImagePose, DronePose
 from src.ranging.camera_model import CameraParams
 from src.distance.kalman_filter import KalmanFilter
 from typing import List
@@ -46,7 +46,7 @@ class DistanceCalculator:
             [0, 0, 1]
         ], dtype=np.float32)
 
-    def _agl(self, pose: DronePose) -> float:
+    def _agl(self, pose: ImagePose) -> float:
         """海拔高度 → 离地高度 (AGL)"""
         return pose.height - self.ground_elevation
 
@@ -57,7 +57,7 @@ class DistanceCalculator:
         u = cv2.undistortPoints(pts, self.K, self.camera_params.distortion, P=self.K)
         return float(u[0][0][0]), float(u[0][0][1])
 
-    def _build_world_rotation(self, pose: DronePose) -> np.ndarray:
+    def _build_world_rotation(self, pose: ImagePose) -> np.ndarray:
         """R_world_camera = R_gimbal @ R_mount (假设 R_world_drone = I)"""
         R_gimbal = Rotation.from_euler(
             'ZXY',
@@ -66,7 +66,7 @@ class DistanceCalculator:
         ).as_matrix()
         return R_gimbal @ self.camera_params.extrinsic_rotation
 
-    def _world_ray(self, pose: DronePose, u: float, v: float) -> tuple[np.ndarray, float, bool]:
+    def _world_ray(self, pose: ImagePose, u: float, v: float) -> tuple[np.ndarray, float, bool]:
         """世界坐标系射线-地平面求交。返回 (world_vec, t, valid)。valid=False 表示无地面交点。"""
         x_cam = (u - self.camera_params.cx) / self.camera_params.fx
         y_cam = (v - self.camera_params.cy) / self.camera_params.fy
@@ -77,7 +77,7 @@ class DistanceCalculator:
         t = self._agl(pose) / (-world_vec[2])
         return world_vec, t, True
 
-    def _estimate_uncertainty(self, pose: DronePose, u: float, v: float) -> float:
+    def _estimate_uncertainty(self, pose: ImagePose, u: float, v: float) -> float:
         """像素扰动 + 高度误差传播，估算距离不确定度 (m)"""
         d_ref = self.compute_slant_range(pose, u, v)
         if d_ref is None:
@@ -92,7 +92,7 @@ class DistanceCalculator:
         sigma_height = d_ref / self._agl(pose) * 1.0
         return float(np.sqrt(sigma_pixel ** 2 + sigma_height ** 2))
 
-    def compute_slant_range(self, pose: DronePose, u: float, v: float) -> float | None:
+    def compute_slant_range(self, pose: ImagePose, u: float, v: float) -> float | None:
         """核心方法 — 计算从相机到射线-地平面交点的斜距。射线指天时返回 None。"""
         world_vec, t, valid = self._world_ray(pose, u, v)
         if not valid:
@@ -101,7 +101,7 @@ class DistanceCalculator:
 
     # ── 公开测距方法 ──────────────────────────────────────
 
-    def calculate_distance(self, pose: DronePose, point: tuple[int, int]) -> dict:
+    def calculate_distance(self, pose: ImagePose, point: tuple[int, int]) -> dict:
         """三角测距 — 畸变校正 + 世界射线 + 地平面交点"""
         u, v = self._undistort_point(point)
         world_vec, t, valid = self._world_ray(pose, u, v)
@@ -124,7 +124,7 @@ class DistanceCalculator:
             "uncertainty": round(uncertainty, 2),
         }
 
-    def calculate_geometric_projection(self, pose: DronePose, point: tuple[int, int]) -> float:
+    def calculate_geometric_projection(self, pose: ImagePose, point: tuple[int, int]) -> float:
         """几何投影 — 世界射线与地平面交点的水平距离。无交点返回 -1。"""
         u, v = self._undistort_point(point)
         world_vec, t, valid = self._world_ray(pose, u, v)
@@ -132,7 +132,7 @@ class DistanceCalculator:
             return -1.0
         return float(np.linalg.norm(t * world_vec[:2]))
 
-    def calculate_motion_parallax(self, current_frame: np.ndarray, current_pose: DronePose,
+    def calculate_motion_parallax(self, current_frame: np.ndarray, current_pose: ImagePose,
                                 point: tuple[int, int], dt: float = 0.033) -> float:
         """
         [实验性] 基于尺度变化的运动视差法（用于视频）
@@ -215,7 +215,7 @@ class DistanceCalculator:
         
         return max(0.1, D) if D > 0 else 0.0
 
-    def calculate_slam_vo(self, frames: List[np.ndarray], poses: List[DronePose],
+    def calculate_slam_vo(self, frames: List[np.ndarray], poses: List[ImagePose],
                           point: tuple[int, int], num_frames: int = 5) -> float:
         """
         [实验性] SLAM/VO 多帧三角化算法

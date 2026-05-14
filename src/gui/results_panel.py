@@ -33,11 +33,16 @@ class ResultsPanel(QWidget):
     export_requested = Signal()
     row_selected = Signal(int)
     remove_row_requested = Signal(int)
+    associate_calib_requested = Signal(int, str)  # row, gcp_name
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._results: list[dict] = []
+        self._calib_names: list[str] = []
         self._setup_ui()
+
+    def set_calib_names(self, names: list[str]):
+        self._calib_names = names
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -163,9 +168,15 @@ class ResultsPanel(QWidget):
         if row < 0:
             return
         menu = QMenu(self)
-        act = QAction(f"删除点 {row + 1}", self)
+        act = QAction(f"删除第 {row + 1} 点", self)
         act.triggered.connect(lambda: self.remove_row_requested.emit(row))
         menu.addAction(act)
+        if self._calib_names:
+            calib_menu = menu.addMenu("关联标定点")
+            for name in self._calib_names:
+                act = QAction(name, self)
+                act.triggered.connect(lambda checked, n=name, r=row: self.associate_calib_requested.emit(r, n))
+                calib_menu.addAction(act)
         menu.exec(self._table.viewport().mapToGlobal(pos))
 
     def _on_clear(self):
