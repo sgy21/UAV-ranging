@@ -1,5 +1,6 @@
 """主窗口 — 左固定控制面板 + 右内容区 (UI 改造版, 业务逻辑不变)"""
 import json
+import math
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QSlider, QPushButton, QScrollArea, QFrame, QSizePolicy,
     QInputDialog, QListWidget, QAbstractItemView,
     QDialog, QFormLayout, QDialogButtonBox, QMenu,
+    QToolButton,
 )
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence, QDoubleValidator, QFont
@@ -268,21 +270,51 @@ class MainWindow(QMainWindow):
         scroll.setWidget(container)
         return scroll
 
-    def _make_card(self, title: str) -> tuple[QVBoxLayout, QFrame]:
-        """创建模块卡片：白色背景 + 边框 + 标题"""
+    def _make_card(self, title: str, collapsible: bool = False, collapsed: bool = False) -> tuple[QVBoxLayout, QFrame]:
+        """创建模块卡片：白色背景 + 边框 + 标题。
+        collapsible=True 时标题栏可点击折叠/展开；collapsed 控制初始状态。
+        """
         card = QFrame()
         card.setProperty("card", True)
         card.setStyleSheet("QFrame[card=\"true\"] { background: #FFFFFF; border: 1px solid #E8E8E8; border-radius: 4px; }")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(10, 8, 10, 10)
-        card_layout.setSpacing(6)
-        lbl = QLabel(title)
-        lbl.setStyleSheet("font-weight: bold; font-size: 14px; color: #333; padding-bottom: 2px;")
-        card_layout.addWidget(lbl)
-        return card_layout, card
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # 标题行
+        if collapsible:
+            toggle = QToolButton()
+            toggle.setText(title)
+            toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            toggle.setArrowType(Qt.ArrowType.DownArrow if not collapsed else Qt.ArrowType.RightArrow)
+            toggle.setStyleSheet(
+                "QToolButton { font-weight: bold; font-size: 14px; color: #333; "
+                "border: none; padding: 8px 10px 4px 10px; background: transparent; }"
+                "QToolButton:hover { background: #F0F0F0; }")
+            toggle.setCheckable(True)
+            toggle.setChecked(not collapsed)
+            outer.addWidget(toggle)
+        else:
+            lbl = QLabel(title)
+            lbl.setStyleSheet("font-weight: bold; font-size: 14px; color: #333; padding: 8px 10px 4px 10px;")
+            outer.addWidget(lbl)
+
+        # 内容区
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(10, 4, 10, 10)
+        body_layout.setSpacing(6)
+        outer.addWidget(body)
+
+        if collapsible:
+            body.setVisible(not collapsed)
+            toggle.toggled.connect(lambda checked: (body.setVisible(checked),
+                toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)))
+
+        return body_layout, card
 
     def _card_file_ops(self) -> QFrame:
-        layout, card = self._make_card("文件操作")
+        layout, card = self._make_card("文件操作", collapsible=True, collapsed=True)
         for label, slot, btn_type in [
             ("打开图片", self._open_image, "primary"),
             ("打开视频", self._open_video, "primary"),
@@ -307,12 +339,15 @@ class MainWindow(QMainWindow):
 
     def _card_params(self) -> QFrame:
         layout, card = self._make_card("参数配置")
-        self._lbl_fx = QLabel("fx: 1200.0"); layout.addWidget(self._lbl_fx)
-        self._lbl_fy = QLabel("fy: 1200.0"); layout.addWidget(self._lbl_fy)
-        self._lbl_cx = QLabel("cx: 960.0"); layout.addWidget(self._lbl_cx)
-        self._lbl_cy = QLabel("cy: 540.0"); layout.addWidget(self._lbl_cy)
+        self._lbl_fx = QLabel("fx: 1200.0"); self._lbl_fy = QLabel("fy: 1200.0")
+        self._lbl_cx = QLabel("cx: 960.0"); self._lbl_cy = QLabel("cy: 540.0")
+        row1 = QHBoxLayout(); row1.setSpacing(4)
+        for w in [self._lbl_fx, self._lbl_fy, self._lbl_cx, self._lbl_cy]:
+            w.setStyleSheet("font-size: 11px; color: #888;")
+            row1.addWidget(w)
+        row1.addStretch()
+        layout.addLayout(row1)
 
-        layout.addWidget(QLabel(""))
         self._input_ground_elev = self._make_gps_input("地面高程:", " m")
         self._input_ground_elev._input.setText("0.0")
         self._input_ground_elev._input.textChanged.connect(self._on_ground_elevation_changed)
@@ -328,8 +363,7 @@ class MainWindow(QMainWindow):
         btn_recalc.clicked.connect(self._on_recalculate)
         layout.addWidget(btn_recalc)
 
-        layout.addWidget(QLabel(""))
-        hint = QLabel("完整参数编辑 → 右侧「相机参数」标签页")
+        hint = QLabel("完整参数 → 右侧「相机参数」")
         hint.setProperty("role", "hint")
         layout.addWidget(hint)
         return card
@@ -438,16 +472,20 @@ class MainWindow(QMainWindow):
         self._lbl_ref_mixed = QLabel("参考(混合): —")
         self._lbl_err_abs = QLabel("绝对误差: —")
         self._lbl_err_rel = QLabel("相对误差: —")
+        self._lbl_warning = QLabel("")
+        self._lbl_warning.setWordWrap(True)
+        self._lbl_warning.setStyleSheet("font-size: 11px; padding: 2px 4px; background: #FFF3E0; color: #E65100; border-radius: 3px;")
+        self._lbl_warning.setVisible(False)
         for w in [self._lbl_point, self._lbl_slant, self._lbl_horiz,
                    self._lbl_hdiff, self._lbl_world, self._lbl_uncert,
                    self._lbl_ref_gps, self._lbl_ref_mixed,
-                   self._lbl_err_abs, self._lbl_err_rel]:
-            w.setStyleSheet("font-size: 12px; padding: 1px 0;")
+                   self._lbl_err_abs, self._lbl_err_rel, self._lbl_warning]:
+            w.setStyleSheet("font-size: 12px; padding: 1px 0;" if w is not self._lbl_warning else w.styleSheet())
             layout.addWidget(w)
         return card
 
     def _card_tracking(self) -> QFrame:
-        layout, card = self._make_card("视频跟踪")
+        layout, card = self._make_card("视频跟踪", collapsible=True, collapsed=True)
         self._btn_start_track = QPushButton("开始跟踪")
         self._btn_start_track.setProperty("btn", "primary")
         self._btn_start_track.clicked.connect(self._on_start_tracking)
@@ -1076,6 +1114,29 @@ class MainWindow(QMainWindow):
             f"绝对误差: {abs_err:+.2f} m" if abs_err is not None else "绝对误差: —")
         self._lbl_err_rel.setText(
             f"相对误差: {rel_err:+.2f}%" if rel_err is not None else "相对误差: —")
+        self._update_warning(result)
+
+    def _update_warning(self, result: dict):
+        warnings = []
+        pose = self._get_current_pose()
+        if pose and abs(pose.pitch_angle) < 15.0:
+            sens = self._agl() / (math.sin(math.radians(abs(pose.pitch_angle))) ** 2) * math.pi / 180
+            warnings.append(f"浅俯角 {pose.pitch_angle:.1f}°：1° 角度误差 ≈ {sens:.0f}m 距离误差，结果不可靠")
+        if result.get("ref_dist_gps") is not None:
+            slant = result.get("slant_distance", 0)
+            ref = result["ref_dist_gps"]
+            if ref > 0 and abs(slant - ref) / ref > 0.3:
+                warnings.append(f"光学测距({slant:.0f}m)与 GPS 参考({ref:.0f}m)偏差 >30%，请检查相机 GPS 或选点位置")
+        if warnings:
+            self._lbl_warning.setText("\n".join(warnings))
+            self._lbl_warning.setVisible(True)
+        else:
+            self._lbl_warning.setVisible(False)
+
+    def _agl(self) -> float:
+        if self._pose is None:
+            return 0.0
+        return self._pose.height - self._ground_elevation
 
     def _on_points_cleared(self):
         self._results.clear(); self._results_panel.clear()
@@ -1460,7 +1521,7 @@ class MainWindow(QMainWindow):
         if self._zoom_factor <= 0:
             self._zoom_factor = 1.0
             self._input_zoom._input.setText("1.0")
-        self._sync_param_labels()
+        self._sync_camera_to_image()
 
     def _on_recalculate(self):
         """用当前参数（地面高程、变焦倍数）重算全部已有测距结果"""
