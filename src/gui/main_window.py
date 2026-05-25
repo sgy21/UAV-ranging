@@ -1,6 +1,7 @@
 """主窗口 — 左固定控制面板 + 右内容区 (UI 改造版, 业务逻辑不变)"""
 import json
 import math
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -32,7 +33,7 @@ from src.tracking import PointTracker
 from src.ranging.triangulator import MultiViewTriangulator
 
 LEFT_WIDTH = 280
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+PROJECT_ROOT = Path(sys._MEIPASS) if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent.parent.parent
 
 
 class CalibPointDialog(QDialog):
@@ -435,12 +436,19 @@ class MainWindow(QMainWindow):
         layout, card = self._make_card("标定点")
 
         self._calib_list = QListWidget()
-        self._calib_list.setMaximumHeight(80)
+        self._calib_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._calib_list.setMinimumHeight(30)
         self._calib_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._calib_list.customContextMenuRequested.connect(self._on_calib_context_menu)
         self._calib_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._calib_list.itemDoubleClicked.connect(self._on_calib_double_clicked)
         layout.addWidget(self._calib_list)
+
+        # 根据内容动态调整高度
+        self._calib_list.model().rowsInserted.connect(lambda: self._calib_list.setFixedHeight(
+            max(30, self._calib_list.sizeHintForRow(0) * max(1, self._calib_list.count()) + 4)))
+        self._calib_list.model().rowsRemoved.connect(lambda: self._calib_list.setFixedHeight(
+            max(30, self._calib_list.sizeHintForRow(0) * max(1, self._calib_list.count()) + 4)))
 
         btn_row = QHBoxLayout()
         add_btn = QPushButton("+ 新增")
@@ -1282,6 +1290,12 @@ class MainWindow(QMainWindow):
         for cp in self._calib_mgr.points:
             desc = f"  ({cp.description})" if cp.description else ""
             self._calib_list.addItem(f"{cp.name}{desc}")
+        self._resize_calib_list()
+
+    def _resize_calib_list(self):
+        n = max(1, self._calib_list.count())
+        h = self._calib_list.sizeHintForRow(0)
+        self._calib_list.setFixedHeight(max(30, h * n + 4))
 
     def _on_calib_double_clicked(self, item):
         name = item.text().split("  (")[0]
