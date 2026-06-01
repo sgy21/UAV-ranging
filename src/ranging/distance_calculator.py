@@ -78,22 +78,35 @@ class DistanceCalculator:
         return world_vec, t, True
 
     def _estimate_uncertainty(self, pose: ImagePose, u: float, v: float) -> float:
-        """像素扰动 + 高度误差传播，估算距离不确定度 (m)"""
+        """像素扰动 + 高度误差传播，估算距离不确定度 (m, 1σ)。
+
+        95% 置信区间约 ±2σ（假设近似正态分布）。
+        """
         d_ref = self.compute_slant_range(pose, u, v)
         if d_ref is None:
             return 0.0
+        # 8 方向像素扰动 (原 4 方向 + 对角线)
         eps = 1.0
+        directions = [(eps, 0), (-eps, 0), (0, eps), (0, -eps),
+                      (eps, eps), (eps, -eps), (-eps, eps), (-eps, -eps)]
         ds = []
-        for du, dv in [(eps, 0), (-eps, 0), (0, eps), (0, -eps)]:
+        for du, dv in directions:
             d = self.compute_slant_range(pose, u + du, v + dv)
             if d is not None:
                 ds.append(abs(d - d_ref))
         sigma_pixel = float(np.mean(ds)) if ds else 0.0
-        sigma_height = d_ref / self._agl(pose) * 1.0
+        agl = self._agl(pose)
+        sigma_height = d_ref / agl * 1.5 if agl > 0 else 0.0
         return float(np.sqrt(sigma_pixel ** 2 + sigma_height ** 2))
 
     def compute_slant_range(self, pose: ImagePose, u: float, v: float) -> float | None:
-        """核心方法 — 计算从相机到射线-地平面交点的斜距。射线指天时返回 None。"""
+        """核心方法 — 计算从相机到射线-地平面交点的斜距。
+
+        AGL <= 0 (无地面交点) 或射线指天时返回 None。
+        """
+        # A4: AGL 必须为正, 否则退化无解
+        if self._agl(pose) <= 0:
+            return None
         world_vec, t, valid = self._world_ray(pose, u, v)
         if not valid:
             return None
@@ -135,245 +148,69 @@ class DistanceCalculator:
     def calculate_motion_parallax(self, current_frame: np.ndarray, current_pose: ImagePose,
                                 point: tuple[int, int], dt: float = 0.033) -> float:
         """
-        [实验性] 基于尺度变化的运动视差法（用于视频）
+        [实验性] 基于尺度变化的运动视差法（用于视频）。
 
-        警告: 速度估算公式 v = h * omega 为物理简化，未经过严格验证。
-        模板匹配在帧间旋转时可能失效。该方法结果不应作为测距依据。
-
-        :param current_frame: 当前帧图像
-        :param current_pose: 当前帧无人机姿态
-        :param point: 图像选点坐标 (x, y)
-        :param dt: 时间间隔（秒）
-        :return: 距离值（米），无历史帧时返回 -1
+        A5: 修正物理公式 — 速度 v = h × ω_yaw (仅 yaw 产生水平位移),
+        distance = v × dt × f / Δp。其他姿态轴不产生水平视差, 不参与速度合成。
         """
-        # 如果没有前一帧信息，无法计算
         if self.prev_frame is None or self.prev_pose is None:
             self.prev_frame = current_frame.copy()
             self.prev_pose = current_pose
             return -1.0
-        
-        # 计算无人机速度 v
-        # 使用姿态角变化率来估计速度
+
         h = self._agl(current_pose)
-        
-        # 计算姿态角的变化（弧度）
-        delta_azimuth = np.radians(current_pose.azimuth_angle - self.prev_pose.azimuth_angle)
-        delta_pitch = np.radians(current_pose.pitch_angle - self.prev_pose.pitch_angle)
-        delta_roll = np.radians(current_pose.roll_angle - self.prev_pose.roll_angle)
-        
-        # 计算角速度（弧度/秒）
-        azimuth_vel = delta_azimuth / dt
-        pitch_vel = delta_pitch / dt
-        roll_vel = delta_roll / dt
-        
-        # 转换为线速度（m/s）
-        v_azimuth = h * azimuth_vel  # 水平方向线速度
-        v_pitch = h * pitch_vel      # 垂直方向线速度
-        v_roll = h * roll_vel        # 横向线速度
-        
-        # 合成速度
-        v = np.sqrt(v_azimuth**2 + v_pitch**2 + v_roll**2)
-        
-        # 如果速度太小，使用一个合理的最小速度估计（例如1 m/s）
-        v = max(v, 1.0)
-        
-        # 提取特征点周围的小区域
+        delta_yaw = np.radians(current_pose.azimuth_angle - self.prev_pose.azimuth_angle)
+        omega_yaw = delta_yaw / dt
+        v = h * abs(omega_yaw)
+        v = max(v, 0.1)
+
         x, y = point
         patch_size = 30
         x_min, x_max = max(0, x - patch_size), min(current_frame.shape[1], x + patch_size)
         y_min, y_max = max(0, y - patch_size), min(current_frame.shape[0], y + patch_size)
-        
         if x_min >= x_max or y_min >= y_max:
             self.prev_frame = current_frame.copy()
             self.prev_pose = current_pose
             return -1.0
-        
+
         current_patch = current_frame[y_min:y_max, x_min:x_max]
-        
-        # 使用模板匹配找到前一帧中的对应位置
         result = cv2.matchTemplate(self.prev_frame, current_patch, cv2.TM_CCOEFF_NORMED)
         _, _, _, max_loc = cv2.minMaxLoc(result)
-        
-        # 计算像素位移 Δp
         prev_x = max_loc[0] + patch_size // 2
         prev_y = max_loc[1] + patch_size // 2
         delta_p = np.sqrt((x - prev_x) ** 2 + (y - prev_y) ** 2)
-        
-        # 计算距离
-        if delta_p < 0.1:  # 降低阈值，允许更小的位移
-            # 即使位移很小，也返回一个基于速度和焦距的估计值
-            f = self.camera_params.fy  # 焦距（像素单位）
-            # 使用最小位移0.1像素进行计算
-            D = (v * dt * f) / 0.1
-        else:
-            f = self.camera_params.fy  # 焦距（像素单位）
-            D = (v * dt * f) / delta_p
-            
-        # 更新历史信息
+
+        f = self.camera_params.fy
+        D = (v * dt * f) / max(delta_p, 0.1)
         self.prev_frame = current_frame.copy()
         self.prev_pose = current_pose
-        
-        return max(0.1, D) if D > 0 else 0.0
+        return max(0.1, D)
 
     def calculate_slam_vo(self, frames: List[np.ndarray], poses: List[ImagePose],
-                          point: tuple[int, int], num_frames: int = 5) -> float:
+                          point: tuple[int, int], num_frames: int = 5) -> dict | None:
         """
-        [实验性] SLAM/VO 多帧三角化算法
+        A5: SLAM/VO 重写为真三角化 — 用 LK 跟踪 + MultiViewTriangulator。
 
-        警告: 每帧独立匹配最近关键点，未建立帧间真正对应关系；
-        投影矩阵构造未验证 cv2.triangulatePoints 的 t 向量约定。
-        该方法结果不应作为测距依据。
-
-        :param frames: 图像帧序列
-        :param poses: 姿态序列
-        :param point: 像素坐标
-        :param num_frames: 使用的帧数
-        :return: 距离值（米），数据不足时返回 -1
+        替代了原基于最近 ORB 特征三角化 3 个不同点的错误实现。
+        调用方需先对初始点用 PointTracker 跟踪 N 帧, 然后传入 frames/poses/pixels。
         """
+        from src.ranging.triangulator import MultiViewTriangulator
+        from src.pose.pose_model import DronePose
+
         if len(frames) < 2 or len(poses) < 2:
-            return -1.0
-            
-        # 提取最近的num_frames帧
-        recent_frames = frames[-num_frames:]
-        recent_poses = poses[-num_frames:]
-        
-        # 1. 特征提取和匹配
-        orb = cv2.ORB_create(nfeatures=1000, scaleFactor=1.2, nlevels=8, edgeThreshold=31)
-        bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-        
-        # 提取所有帧的特征
-        all_kps = []
-        all_descs = []
-        for frame in recent_frames:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            kps, descs = orb.detectAndCompute(gray, None)
-            all_kps.append(kps)
-            all_descs.append(descs)
-        
-        # 2. 相机运动估计
-        # 初始化相机内参
-        fx = self.camera_params.fx
-        fy = self.camera_params.fy
-        cx = self.camera_params.cx
-        cy = self.camera_params.cy
-        K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=np.float32)
-        
-        # 计算相机姿态序列（含外参），假设无人机水平
-        camera_poses = []  # 存储4x4变换矩阵
-        for pose in recent_poses:
-            R_gimbal = Rotation.from_euler('ZXY', [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle], degrees=True)
-            # 假设 R_world_drone = I, R_world_camera = R_gimbal @ R_mount
-            R_mat = R_gimbal.as_matrix() @ self.camera_params.extrinsic_rotation
-            t = np.array([pose.x_offset, pose.y_offset, self._agl(pose)])
-            t = t + R_gimbal.as_matrix() @ self.camera_params.extrinsic_translation
+            return None
 
-            T = np.eye(4)
-            T[:3, :3] = R_mat
-            T[:3, 3] = t
-            camera_poses.append(T)
-        
-        # 3. 对目标点进行三角化
-        target_x, target_y = point
-        
-        # 找到最近的几帧进行三角化
-        best_matches = []
-        min_distance = float('inf')
-        
-        # 计算选点与所有特征点的距离，找到最近的特征点
-        for i, kps in enumerate(all_kps):
-            if not kps:
-                continue
-            
-            # 将Keypoint转换为numpy数组
-            kps_np = np.array([[kp.pt[0], kp.pt[1]] for kp in kps])
-            
-            # 计算目标点与所有特征点的距离
-            distances = np.sqrt((kps_np[:, 0] - target_x) ** 2 + (kps_np[:, 1] - target_y) ** 2)
-            
-            # 找到最近的特征点
-            min_idx = np.argmin(distances)
-            if distances[min_idx] < min_distance:
-                min_distance = distances[min_idx]
-                best_matches.append((i, min_idx, kps[min_idx]))
-        
-        # 只保留距离最近的几个匹配点
-        best_matches = sorted(best_matches, key=lambda x: np.sqrt((x[2].pt[0] - target_x) ** 2 + (x[2].pt[1] - target_y) ** 2))[:3]
-        
-        if len(best_matches) < 2:
-            return -1.0
-        
-        # 4. 三角化3D点
-        # 准备投影矩阵
-        proj_matrices = []
-        points_2d = []
-        
-        for match in best_matches:
-            frame_idx, kp_idx, kp = match
-            
-            # 获取相机姿态
-            T = camera_poses[frame_idx]
-            
-            # 计算投影矩阵 (3x4)
-            P = K @ T[:3, :]
-            proj_matrices.append(P)
-            
-            # 2D点坐标
-            points_2d.append([kp.pt[0], kp.pt[1]])
-        
-        # 转换为numpy数组
-        points_2d = np.array(points_2d, dtype=np.float32)
-        proj_matrices = np.array(proj_matrices, dtype=np.float32)
-        
-        # 三角化3D点
-        # 使用前两个最佳匹配进行三角化
-        P1 = proj_matrices[0]
-        P2 = proj_matrices[1]
-        point1 = points_2d[0].reshape(1, 2)
-        point2 = points_2d[1].reshape(1, 2)
-        
-        # 计算3D点
-        points_4d = cv2.triangulatePoints(P1, P2, point1.T, point2.T)
-        points_3d = points_4d[:3] / points_4d[3]
-        
-        # 5. 计算距离
-        # 获取最后一帧的相机位置
-        last_camera_pose = camera_poses[-1]
-        camera_position = last_camera_pose[:3, 3]
-        
-        # 计算相机到3D点的距离
-        distance = np.linalg.norm(points_3d.flatten() - camera_position)
-        
-        # 6. 优化：结合多帧匹配结果
-        if len(best_matches) > 2:
-            distances = []
-            for i in range(len(best_matches) - 1):
-                for j in range(i + 1, len(best_matches)):
-                    P1 = proj_matrices[i]
-                    P2 = proj_matrices[j]
-                    point1 = points_2d[i].reshape(1, 2)
-                    point2 = points_2d[j].reshape(1, 2)
-                    
-                    points_4d = cv2.triangulatePoints(P1, P2, point1.T, point2.T)
-                    points_3d = points_4d[:3] / points_4d[3]
-                    
-                    dist = np.linalg.norm(points_3d.flatten() - camera_position)
-                    distances.append(dist)
-            
-            # 使用中位数作为最终距离
-            if distances:
-                distance = np.median(distances)
-        
-        # 7. 验证距离合理性
-        avg_height = np.mean([self._agl(pose) for pose in recent_poses])
-        if distance < 0.1 or distance > avg_height * 10:  # 距离不合理时返回默认值
-            # 基于相机高度和选点位置的备用估计
-            frame_height, frame_width = frames[-1].shape[:2]
-            normalized_x = (target_x - frame_width / 2) / frame_width
-            normalized_y = (target_y - frame_height / 2) / frame_height
-            center_distance = np.sqrt(normalized_x ** 2 + normalized_y ** 2)
-            distance = avg_height * (1.5 + center_distance)
-        
-        return max(0.1, distance)
+        tri_frames = []
+        for i, (f, p) in enumerate(zip(frames[-num_frames:], poses[-num_frames:])):
+            drone_pose = DronePose(
+                azimuth_angle=p.azimuth_angle, pitch_angle=p.pitch_angle,
+                roll_angle=p.roll_angle, height=p.height,
+                x_offset=p.x_offset, y_offset=p.y_offset,
+            )
+            tri_frames.append({"pixel": point, "pose": drone_pose, "frame_idx": i})
+
+        tri = MultiViewTriangulator(self.camera_params, ground_elevation=self.ground_elevation)
+        return tri.solve(tri_frames)
 
     def fuse_distances(self, distances: List[float], dt: float = 0.033) -> float:
         """

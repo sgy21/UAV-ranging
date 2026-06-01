@@ -36,22 +36,22 @@ class PosePanel(QWidget):
 
         self._input_azimuth = QLineEdit("--")
         self._input_azimuth.setStyleSheet("font-size: 13px; font-weight: bold;")
-        self._input_azimuth.textChanged.connect(self._on_field_edit)
+        self._input_azimuth.editingFinished.connect(self._on_field_edit)
         form.addRow("方位角 (°):", self._input_azimuth)
 
         self._input_pitch = QLineEdit("--")
         self._input_pitch.setStyleSheet("font-size: 13px; font-weight: bold;")
-        self._input_pitch.textChanged.connect(self._on_field_edit)
+        self._input_pitch.editingFinished.connect(self._on_field_edit)
         form.addRow("俯仰角 (°):", self._input_pitch)
 
         self._input_roll = QLineEdit("--")
         self._input_roll.setStyleSheet("font-size: 13px; font-weight: bold;")
-        self._input_roll.textChanged.connect(self._on_field_edit)
+        self._input_roll.editingFinished.connect(self._on_field_edit)
         form.addRow("滚转角 (°):", self._input_roll)
 
         self._input_height = QLineEdit("--")
         self._input_height.setStyleSheet("font-size: 13px; font-weight: bold;")
-        self._input_height.textChanged.connect(self._on_field_edit)
+        self._input_height.editingFinished.connect(self._on_field_edit)
         form.addRow("高度 (m):", self._input_height)
 
         layout.addWidget(group)

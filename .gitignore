@@ -15,6 +15,9 @@ output/
 _debug*
 data/_debug*
 
+# Large media
+data/video/
+
 # Build artifacts
 dist/
 *.exe

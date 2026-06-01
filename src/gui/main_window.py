@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QDialog, QFormLayout, QDialogButtonBox, QMenu,
     QToolButton,
 )
+from PySide6.QtGui import QShortcut
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QAction, QKeySequence, QDoubleValidator, QFont
 import cv2
@@ -190,6 +191,7 @@ class MainWindow(QMainWindow):
         self._btn_mode_toggle = QPushButton("进入选点模式")
         self._btn_mode_toggle.setProperty("btn", "primary")
         self._btn_mode_toggle.setCheckable(True)
+        self._btn_mode_toggle.setToolTip("切换选点/浏览模式 (快捷键: V / Esc)")
         self._btn_mode_toggle.toggled.connect(self._on_mode_toggled)
         mb_layout.addWidget(self._lbl_mode)
         mb_layout.addWidget(self._btn_mode_toggle)
@@ -219,6 +221,7 @@ class MainWindow(QMainWindow):
         vc_layout.setContentsMargins(4, 2, 4, 2)
         self._btn_play = QPushButton("播放")
         self._btn_play.setProperty("btn", "primary")
+        self._btn_play.setToolTip("播放/暂停视频 (快捷键: Space)")
         self._btn_play.clicked.connect(self._toggle_video_play)
         self._video_slider = QSlider(Qt.Orientation.Horizontal)
         self._video_slider.sliderMoved.connect(self._seek_video)
@@ -358,12 +361,12 @@ class MainWindow(QMainWindow):
 
         self._input_ground_elev = self._make_gps_input("地面高程:", " m")
         self._input_ground_elev._input.setText("0.0")
-        self._input_ground_elev._input.textChanged.connect(self._on_ground_elevation_changed)
+        self._input_ground_elev._input.editingFinished.connect(self._on_ground_elevation_changed)
         layout.addWidget(self._input_ground_elev)
 
         self._input_zoom = self._make_gps_input("变焦倍数:", "×")
         self._input_zoom._input.setText("1.0")
-        self._input_zoom._input.textChanged.connect(self._on_zoom_changed)
+        self._input_zoom._input.editingFinished.connect(self._on_zoom_changed)
         layout.addWidget(self._input_zoom)
 
         btn_recalc = QPushButton("重算全部结果")
@@ -507,10 +510,12 @@ class MainWindow(QMainWindow):
         layout, card = self._make_card("视频跟踪", collapsible=True, collapsed=True)
         self._btn_start_track = QPushButton("开始跟踪")
         self._btn_start_track.setProperty("btn", "primary")
+        self._btn_start_track.setToolTip("开始对当前测点执行多帧跟踪 (视频模式)")
         self._btn_start_track.clicked.connect(self._on_start_tracking)
         self._btn_start_track.setEnabled(False)
         self._btn_stop_track = QPushButton("停止跟踪")
         self._btn_stop_track.setProperty("btn", "secondary")
+        self._btn_stop_track.setToolTip("停止所有跟踪线程")
         self._btn_stop_track.clicked.connect(self._on_stop_tracking)
         self._btn_stop_track.setEnabled(False)
         self._lbl_track_status = QLabel("未启动")
@@ -525,6 +530,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(sep)
         self._btn_extract_osd = QPushButton("提取OSD姿态")
         self._btn_extract_osd.setProperty("btn", "secondary")
+        self._btn_extract_osd.setToolTip("对当前视频帧做 OCR 提取方位/俯仰/滚转 + 高度")
         self._btn_extract_osd.setEnabled(False)
         self._btn_extract_osd.clicked.connect(self._on_extract_osd_clicked)
         self._lbl_osd_status = QLabel("")
@@ -578,6 +584,14 @@ class MainWindow(QMainWindow):
         self._results_panel.remove_row_requested.connect(self._on_remove_row)
         self._results_panel.associate_calib_requested.connect(self._on_associate_calib)
         self._btn_mode_toggle.setEnabled(False)
+
+        # B3: 键盘快捷键
+        QShortcut(QKeySequence("Space"), self, activated=self._on_shortcut_play)
+        QShortcut(QKeySequence("V"), self, activated=self._on_shortcut_toggle_mode)
+        QShortcut(QKeySequence("Escape"), self, activated=self._on_shortcut_exit_mode)
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_shortcut_undo)
+        QShortcut(QKeySequence("Right"), self, activated=lambda: self._on_shortcut_seek(1))
+        QShortcut(QKeySequence("Left"), self, activated=lambda: self._on_shortcut_seek(-1))
 
     def _on_mode_toggled(self, checked: bool):
         self._viewer.set_selection_mode(checked)
@@ -1066,11 +1080,10 @@ class MainWindow(QMainWindow):
     # ═══════════════════════════════════════════════════════════════
 
     def _on_point_candidate(self, x: int, y: int):
-        """单击候选点 → 弹窗确认 → 确认后计算距离"""
+        """单击候选点 → 直接提交测距 (B2: 去模态)"""
         if self._calculator is None:
             self._status_label.setText("请先加载相机配置"); return
 
-        # 视频模式无姿态 → 提示暂停以自动 OCR
         if self._is_video_mode and self._get_current_pose() is None:
             self._status_label.setText("请暂停视频，OCR 将自动提取姿态后选点测距")
             return
@@ -1078,14 +1091,7 @@ class MainWindow(QMainWindow):
         if self._get_current_pose() is None:
             self._status_label.setText("请先加载姿态文件")
             return
-        reply = QMessageBox.question(
-            self, "确认选点",
-            f"选取像素 ({x}, {y}) 作为测距目标点？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self._on_point_selected(x, y)
+        self._on_point_selected(x, y)
 
     def _on_point_selected(self, x: int, y: int):
         if self._calculator is None:
@@ -1136,6 +1142,39 @@ class MainWindow(QMainWindow):
             self._add_tracker(point, init_dist)
         elif self._is_video_mode:
             self._btn_start_track.setEnabled(True)
+
+    # ── B3 快捷键处理 ───────────────────────────────────────────
+
+    def _on_shortcut_play(self):
+        if not self._is_video_mode or self._btn_play is None:
+            return
+        self._btn_play.click()
+
+    def _on_shortcut_toggle_mode(self):
+        if not self._btn_mode_toggle.isEnabled():
+            return
+        self._btn_mode_toggle.toggle()
+
+    def _on_shortcut_exit_mode(self):
+        if self._btn_mode_toggle.isChecked():
+            self._btn_mode_toggle.setChecked(False)
+
+    def _on_shortcut_undo(self):
+        if not self._selected_points:
+            return
+        self._selected_points.pop()
+        if self._results:
+            self._results.pop()
+            self._results_panel.update_results(self._results)
+        self._viewer.set_points(self._selected_points)
+        self._status_label.setText(f"已撤销最后一个测点 (剩余 {len(self._selected_points)})")
+
+    def _on_shortcut_seek(self, delta: int):
+        if not self._is_video_mode or self._video_worker is None:
+            return
+        new_idx = max(0, (self._video_frame_idx or 0) + delta)
+        if hasattr(self._video_worker, "seek"):
+            self._video_worker.seek(new_idx)
 
     def _update_result_card(self, result: dict, point: tuple):
         self._lbl_point.setText(f"像素坐标: ({point[0]}, {point[1]})")
@@ -1627,6 +1666,24 @@ class MainWindow(QMainWindow):
                 self._results[i]["rel_error_pct"] = error_data.get("rel_error_pct")
                 self._results[i]["_point_gps"] = pt_gps
         self._status_label.setText(f"已重算 {len(self._results)} 个结果 (变焦 {self._zoom_factor:.1f}×, AGL≈{self._pose.height - self._ground_elevation:.0f}m)")
+
+        # A8: 多帧一致性自检 — 统计 GPS 关联点的相对误差率
+        rel_errors = [self._results[i].get("rel_error_pct")
+                      for i in range(len(self._results))
+                      if self._results[i].get("rel_error_pct") is not None]
+        if len(rel_errors) >= 3:
+            avg_err = sum(abs(e) for e in rel_errors) / len(rel_errors)
+            if avg_err > 30:
+                QMessageBox.warning(
+                    self, "标定/姿态异常警告",
+                    f"已关联 GPS 的 {len(rel_errors)} 个测点平均相对误差 {avg_err:.1f}%。\n"
+                    "强烈建议检查相机标定或姿态数据。",
+                )
+            elif avg_err > 10:
+                self._status_label.setText(
+                    self._status_label.text() +
+                    f" ⚠ 平均相对误差 {avg_err:.1f}% (偏高)"
+                )
 
     # ═══════════════════════════════════════════════════════════════
     # OSD 姿态提取

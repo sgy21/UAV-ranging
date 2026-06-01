@@ -236,12 +236,18 @@ class ImageViewer(QGraphicsView):
                     hit = i
                     break
             if hit >= 0:
-                del self._points[hit]
-                self._highlighted = -1
-                self._redraw_markers()
-                self.point_removed.emit(hit)
-                if not self._points:
-                    self.point_cleared.emit()
+                from PySide6.QtWidgets import QMenu
+                menu = QMenu(self.viewport())
+                act_del = menu.addAction(f"删除第 {hit + 1} 点")
+                menu.addAction("取消")
+                chosen = menu.exec(event.globalPosition().toPoint())
+                if chosen is act_del:
+                    del self._points[hit]
+                    self._highlighted = -1
+                    self._redraw_markers()
+                    self.point_removed.emit(hit)
+                    if not self._points:
+                        self.point_cleared.emit()
 
         else:
             super().mousePressEvent(event)

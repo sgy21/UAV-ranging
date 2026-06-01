@@ -104,8 +104,11 @@ class OSDExtractor:
 
         返回 {"longitude": float|None, "latitude": float|None, "height": float|None}
         使用数值范围启发式分类（不依赖 OCR 标签，因中英文模型可能混淆 E/N/H 标签）。
+        A6: ROI 改为相对帧尺寸的百分比, 适配 4K/任意分辨率。
         """
-        x1, y1, x2, y2 = 5, 130, 250, 215
+        h, w = frame.shape[:2]
+        x1, y1 = int(w * 0.003), int(h * 0.120)
+        x2, y2 = int(w * 0.130), int(h * 0.199)
         roi = frame[y1:y2, x1:x2]
         proc = self._preprocess_top_left(roi)
         texts = self._ocr_texts(proc)
@@ -177,23 +180,26 @@ class OSDExtractor:
 
         Returns:
             {
-                "姿态": {"azimuth_angle": float, "pitch_angle": float,
-                         "roll_angle": float, "height": 0.0},
-                "参数": {"变焦倍数": float},
+                "姿态": {"azimuth_angle": float|None, "pitch_angle": float|None,
+                         "roll_angle": float|None, "height": 0.0},
+                "参数": {"变焦倍数": float|None},
+                "_ocr_success": bool,  # A6: 显式标记 OCR 是否成功
             }
         """
         bar = self._extract_bottom_bar(frame)
+        ocr_success = any(bar[k] is not None for k in ("azimuth", "pitch", "roll", "zoom"))
 
         return {
             "姿态": {
-                "azimuth_angle": bar["azimuth"] if bar["azimuth"] is not None else 0.0,
-                "pitch_angle": bar["pitch"] if bar["pitch"] is not None else 0.0,
-                "roll_angle": bar["roll"] if bar["roll"] is not None else 0.0,
+                "azimuth_angle": bar["azimuth"],
+                "pitch_angle": bar["pitch"],
+                "roll_angle": bar["roll"],
                 "height": 0.0,
             },
             "参数": {
-                "变焦倍数": bar["zoom"] if bar["zoom"] is not None else 1.0,
+                "变焦倍数": bar["zoom"],
             },
+            "_ocr_success": ocr_success,
         }
 
     def extract_full(self, frame: np.ndarray) -> dict:

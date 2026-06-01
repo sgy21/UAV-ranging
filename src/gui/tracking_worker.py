@@ -1,6 +1,7 @@
 """后台线程 — 视频帧跟踪计算（LK 光流 + 测距 + Kalman + 三角化）"""
 import cv2
 import numpy as np
+from collections import deque
 from PySide6.QtCore import QObject, Signal, Slot
 
 from src.tracking.point_tracker import PointTracker
@@ -83,15 +84,14 @@ class TrackingWorker(QObject):
                 for s in tracker.history[-300:]
             ])
 
-            # 三角化帧缓存
+            # 三角化帧缓存 — D5: deque(maxlen=30) 替代 list+pop(0)
             if state.quality >= 0.3 and pose:
-                frames = self._tracking_frames.setdefault(t_idx, [])
-                frames.append({
+                if t_idx not in self._tracking_frames:
+                    self._tracking_frames[t_idx] = deque(maxlen=30)
+                self._tracking_frames[t_idx].append({
                     "pixel": (round(state.pixel[0]), round(state.pixel[1])),
                     "pose": pose, "frame_idx": frame_idx,
                 })
-                if len(frames) > 30:
-                    frames.pop(0)
 
         # 清理已死 tracker 的缓存
         for t_idx in list(self._tracking_frames.keys()):
@@ -150,10 +150,10 @@ class TrackingWorker(QObject):
                 self._calculator.camera_params, self._ground_elevation)
 
         t_idx = len(self._trackers) - 1
-        self._tracking_frames[t_idx] = [{
+        self._tracking_frames[t_idx] = deque([{
             "pixel": pixel, "pose": pose,
             "frame_idx": frame_idx,
-        }]
+        }], maxlen=30)
 
     def start_tracking(self, init_frame: np.ndarray, points: list[tuple],
                        distances: list[float], frame_idx: int, pose):
@@ -163,10 +163,10 @@ class TrackingWorker(QObject):
         for t_idx, (pt, dist) in enumerate(zip(points, distances)):
             tracker = PointTracker(init_frame, pt, dist, frame_idx)
             self._trackers.append(tracker)
-            self._tracking_frames[t_idx] = [{
+            self._tracking_frames[t_idx] = deque([{
                 "pixel": pt, "pose": pose,
                 "frame_idx": frame_idx,
-            }]
+            }], maxlen=30)
         self._tracking_active = True
 
         if self._triangulator is None:

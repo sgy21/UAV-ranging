@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QTableWidget, QTableWidgetItem,
     QHeaderView, QPushButton, QHBoxLayout, QLabel, QMenu,
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QSettings
 from PySide6.QtGui import QColor, QAction
 
 
@@ -39,10 +39,32 @@ class ResultsPanel(QWidget):
         super().__init__(parent)
         self._results: list[dict] = []
         self._calib_names: list[str] = []
+        self._settings = QSettings("DroneRanging", "UserPrefs")
         self._setup_ui()
+        self._restore_column_widths()
 
     def set_calib_names(self, names: list[str]):
         self._calib_names = names
+
+    def _restore_column_widths(self):
+        widths = self._settings.value("results/column_widths", None)
+        if widths is None:
+            return
+        try:
+            widths_int = [int(w) for w in widths]
+        except (TypeError, ValueError):
+            return
+        for i, w in enumerate(widths_int):
+            if 0 < i < self._table.columnCount() and w > 20:
+                self._table.setColumnWidth(i, w)
+
+    def _save_column_widths(self):
+        widths = [self._table.columnWidth(i) for i in range(self._table.columnCount())]
+        self._settings.setValue("results/column_widths", widths)
+
+    def closeEvent(self, event):
+        self._save_column_widths()
+        super().closeEvent(event)
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -180,6 +202,17 @@ class ResultsPanel(QWidget):
         menu.exec(self._table.viewport().mapToGlobal(pos))
 
     def _on_clear(self):
+        if not self._results:
+            return
+        from PySide6.QtWidgets import QMessageBox
+        reply = QMessageBox.question(
+            self, "清空确认",
+            f"确定要清空全部 {len(self._results)} 个测点吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
         self.clear()
         self.clear_requested.emit()
 

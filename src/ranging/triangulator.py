@@ -24,6 +24,26 @@ class MultiViewTriangulator:
     def _agl(self, pose: DronePose) -> float:
         return pose.height - self.ground_elevation
 
+    def _camera_center(self, pose: DronePose) -> np.ndarray:
+        """世界坐标系下的相机中心位置 (米)。
+
+        A2: x_offset/y_offset 文档为像素, 须经内参转为米; 然后叠加 R * offset + t_mount + (0, 0, AGL)。
+        """
+        R_gimbal = Rotation.from_euler(
+            'ZXY',
+            [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle],
+            degrees=True,
+        ).as_matrix()
+        R = R_gimbal @ self.camera_params.extrinsic_rotation
+        offset_m = R @ np.array([
+            pose.x_offset / self.camera_params.fx,
+            pose.y_offset / self.camera_params.fy,
+            0.0,
+        ])
+        t = offset_m + R_gimbal @ self.camera_params.extrinsic_translation
+        t[2] += self._agl(pose)
+        return t
+
     def build_projection_matrix(self, pose: DronePose) -> np.ndarray:
         """构建世界→像素投影矩阵 P = K · [R_world_cam | t_world_cam] (3×4)"""
         R_gimbal = Rotation.from_euler(
@@ -32,8 +52,14 @@ class MultiViewTriangulator:
             degrees=True,
         ).as_matrix()
         R = R_gimbal @ self.camera_params.extrinsic_rotation
-        t_body = np.array([pose.x_offset, pose.y_offset, self._agl(pose)])
-        t = t_body + R_gimbal @ self.camera_params.extrinsic_translation
+        # A2: x_offset/y_offset 是像素脱靶量, 经内参转为米 (光轴上偏移 0)
+        offset_m = R @ np.array([
+            pose.x_offset / self.camera_params.fx,
+            pose.y_offset / self.camera_params.fy,
+            0.0,
+        ])
+        t = offset_m + R_gimbal @ self.camera_params.extrinsic_translation
+        t[2] += self._agl(pose)
         P = np.eye(4, dtype=np.float64)
         P[:3, :3] = R
         P[:3, 3] = t
@@ -61,33 +87,42 @@ class MultiViewTriangulator:
         positions = []
         for f in frames:
             p = f["pose"]
-            t_body = np.array([p.x_offset, p.y_offset, self._agl(p)])
-            positions.append(t_body)
+            positions.append(self._camera_center(p))
         positions = np.array(positions)
         max_dist = np.max(np.linalg.norm(positions - positions[0], axis=1))
+
+        # A3: 基线 < 0.5m 视为准退化, 退化为单帧三角化
+        if max_dist < 0.5:
+            return self.solve_single_frame(frames[0]["pose"], frames[0]["pixel"])
 
         # 构建 DLT 矩阵
         n = len(frames)
         A = np.zeros((2 * n, 4), dtype=np.float64)
+        Ps = []
 
         for i, f in enumerate(frames):
             u, v = self._undistort(*f["pixel"])
             P = self.build_projection_matrix(f["pose"])
+            Ps.append(P)
             A[2 * i]     = u * P[2] - P[0]
             A[2 * i + 1] = v * P[2] - P[1]
 
+        # A3: 行归一化改善病态 (Hartley 建议)
+        norms = np.linalg.norm(A, axis=1, keepdims=True)
+        A_normalized = A / np.clip(norms, 1e-12, None)
+
         # SVD 求解
-        _, _, Vt = np.linalg.svd(A)
+        _, _, Vt = np.linalg.svd(A_normalized)
         X = Vt[-1]
         X = X / X[3]
 
         X_world = X[:3]
 
-        # 计算重投影误差
+        # 计算重投影误差 (复用 Ps)
         errors = []
         for i, f in enumerate(frames):
             u_gt, v_gt = f["pixel"]
-            P = self.build_projection_matrix(f["pose"])
+            P = Ps[i]
             proj = P @ X
             if abs(proj[2]) < 1e-10:
                 continue
@@ -287,12 +322,11 @@ class MultiViewTriangulator:
 
         # 返回优化后的结果
         p0 = frames[0]["pose"]
-        cam_t0 = np.array([p0.x_offset, p0.y_offset, self._agl(p0)])
+        cam_t0 = self._camera_center(p0)
         slant = float(np.linalg.norm(X - cam_t0))
         horiz = float(np.linalg.norm(X[:2] - cam_t0[:2]))
 
-        all_pos = np.array([[f["pose"].x_offset, f["pose"].y_offset, self._agl(f["pose"])]
-                            for f in frames])
+        all_pos = np.array([self._camera_center(f["pose"]) for f in frames])
         baseline = float(np.max(np.linalg.norm(all_pos - cam_t0, axis=1)))
 
         confidence = self._compute_confidence(err_mean, baseline, len(frames))
