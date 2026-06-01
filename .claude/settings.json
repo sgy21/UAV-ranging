@@ -8,7 +8,9 @@
       "Bash(git -C c:/Users/27695/Desktop/66 commit -m ' *)",
       "Bash(git -C c:/Users/27695/Desktop/66 log --oneline -20)",
       "Bash(git -C \"c:/Users/27695/Desktop/66\" log --oneline -10)",
-      "Bash(git checkout *)"
+      "Bash(git checkout *)",
+      "Bash(D:/anaconda/python.exe -c ' *)",
+      "Bash(D:/anaconda/python.exe -m pip index versions paddlepaddle)"
     ]
   }
 }

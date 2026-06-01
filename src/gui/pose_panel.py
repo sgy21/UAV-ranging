@@ -1,78 +1,144 @@
-"""姿态数据面板 — 文件加载 + 实时数据预留"""
+"""姿态数据面板 — 文件加载 + PoseSequence 插值 + 手动编辑"""
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QLabel,
     QPushButton, QFileDialog, QGroupBox,
-    QHBoxLayout, QComboBox, QMessageBox,
+    QHBoxLayout, QMessageBox, QProgressBar, QLineEdit,
 )
-from PySide6.QtCore import Signal, QTimer
+from PySide6.QtCore import Signal
+
+from src.pose import PoseParser, PoseSequence, DronePose
 
 
 class PosePanel(QWidget):
-    """显示/加载无人机姿态数据"""
+    """显示/编辑无人机姿态数据，支持 PoseSequence 帧插值。
+
+    四个姿态字段为 QLineEdit，用户可随时编辑：
+      - 文件加载或 OSD 提取时自动填充
+      - 编辑后实时生效
+    """
 
     pose_changed = Signal(object)  # DronePose
+    sequence_loaded = Signal(int)  # sample_count
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pose = None
-        self._pose_sequence = []  # 视频用
-        self._realtime_timer = QTimer(self)
+        self._pose_list = []
+        self._pose_sequence = None
         self._setup_ui()
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
 
-        # 姿态值显示
-        group = QGroupBox("吊舱姿态 (假设无人机水平)")
+        group = QGroupBox("吊舱姿态")
         form = QFormLayout(group)
 
-        self._azimuth = QLabel("--")
-        form.addRow("方位角 (°):", self._azimuth)
-        self._pitch = QLabel("--")
-        form.addRow("俯仰角 (°):", self._pitch)
-        self._roll = QLabel("--")
-        form.addRow("滚转角 (°):", self._roll)
-        self._height = QLabel("--")
-        form.addRow("高度 (m):", self._height)
+        self._input_azimuth = QLineEdit("--")
+        self._input_azimuth.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self._input_azimuth.textChanged.connect(self._on_field_edit)
+        form.addRow("方位角 (°):", self._input_azimuth)
+
+        self._input_pitch = QLineEdit("--")
+        self._input_pitch.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self._input_pitch.textChanged.connect(self._on_field_edit)
+        form.addRow("俯仰角 (°):", self._input_pitch)
+
+        self._input_roll = QLineEdit("--")
+        self._input_roll.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self._input_roll.textChanged.connect(self._on_field_edit)
+        form.addRow("滚转角 (°):", self._input_roll)
+
+        self._input_height = QLineEdit("--")
+        self._input_height.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self._input_height.textChanged.connect(self._on_field_edit)
+        form.addRow("高度 (m):", self._input_height)
+
         layout.addWidget(group)
+
+        self._seq_status = QLabel("")
+        self._seq_status.setStyleSheet("font-size: 11px; color: #888; padding: 2px 0;")
+        layout.addWidget(self._seq_status)
+
+        self._progress = QProgressBar()
+        self._progress.setVisible(False)
+        self._progress.setTextVisible(True)
+        self._progress.setFormat("OSD提取 %p%")
+        layout.addWidget(self._progress)
 
         layout.addStretch()
 
-        # 加载按钮
         btn_layout = QHBoxLayout()
         load_btn = QPushButton("加载姿态文件")
         load_btn.clicked.connect(self._load_pose_file)
         btn_layout.addWidget(load_btn)
         layout.addLayout(btn_layout)
 
-        # 实时数据预留
-        realtime_group = QGroupBox("实时数据 (预留)")
-        realtime_layout = QVBoxLayout(realtime_group)
-        self._source_combo = QComboBox()
-        self._source_combo.addItems(["文件模式", "UDP (预留)", "串口 (预留)"])
-        self._source_combo.setEnabled(False)
-        realtime_layout.addWidget(self._source_combo)
-        layout.addWidget(realtime_group)
+    # ── 字段编辑 ──────────────────────────────────────────────
+
+    def _on_field_edit(self):
+        """用户编辑任意字段时实时更新 pose 并通知外部"""
+        pose = self._build_pose_from_fields()
+        if pose:
+            self._pose = pose
+            self.pose_changed.emit(pose)
+
+    def _build_pose_from_fields(self) -> DronePose | None:
+        """从四个输入框构建 DronePose，解析失败返回 None"""
+        try:
+            return DronePose(
+                azimuth_angle=float(self._input_azimuth.text()),
+                pitch_angle=float(self._input_pitch.text()),
+                roll_angle=float(self._input_roll.text()),
+                height=float(self._input_height.text()),
+            )
+        except (ValueError, TypeError):
+            return None
+
+    # ── 程序化填充（文件加载 / OSD 提取） ─────────────────────
+
+    def _set_fields(self, pose):
+        """用 DronePose 填充输入框，不触发 textChanged 信号"""
+        if pose is None:
+            return
+        for field, value in [
+            (self._input_azimuth, pose.azimuth_angle),
+            (self._input_pitch, pose.pitch_angle),
+            (self._input_roll, pose.roll_angle),
+            (self._input_height, pose.height),
+        ]:
+            field.blockSignals(True)
+            field.setText(f"{value:.2f}")
+            field.blockSignals(False)
+        self._pose = pose
+
+    # ── 文件加载 ──────────────────────────────────────────────
 
     def load_pose_file(self, path: str) -> bool:
-        """公共方法：从文件路径加载姿态（单帧或序列），返回是否成功"""
         try:
-            from src.pose import PoseParser
             import json
             if path.endswith('.json'):
                 with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                 if isinstance(data, list):
-                    self._pose_sequence = PoseParser.from_json_sequence(path)
-                    self._pose = self._pose_sequence[0] if self._pose_sequence else None
+                    if data and "frame_idx" in data[0]:
+                        self._pose_sequence = PoseParser.from_osd_sequence(data)
+                        self._pose_list = []
+                    else:
+                        self._pose_list = PoseParser.from_json_sequence(path)
+                        self._pose_sequence = None
+                    self._pose = self._pose_sequence.interpolate_at(0) if self._pose_sequence else (
+                        self._pose_list[0] if self._pose_list else None)
                 else:
                     self._pose = PoseParser.from_json(path)
-                    self._pose_sequence = [self._pose]
+                    self._pose_list = [self._pose]
+                    self._pose_sequence = None
             else:
-                self._pose_sequence = PoseParser.from_csv_sequence(path)
-                self._pose = self._pose_sequence[0] if self._pose_sequence else None
-            self._update_display()
+                self._pose_list = PoseParser.from_csv_sequence(path)
+                self._pose = self._pose_list[0] if self._pose_list else None
+                self._pose_sequence = None
+
+            self._set_fields(self._pose)
             if self._pose:
                 self.pose_changed.emit(self._pose)
             return self._pose is not None
@@ -81,34 +147,55 @@ class PosePanel(QWidget):
             return False
 
     def _load_pose_file(self):
-        """按钮回调：弹对话框 → 调用公共加载方法"""
         path, _ = QFileDialog.getOpenFileName(
             self, "加载姿态文件", "data", "JSON/CSV (*.json *.csv)")
         if path:
             self.load_pose_file(path)
 
-    def _update_display(self):
-        if self._pose is None:
+    def load_osd_sequence(self, osd_list: list, fps: float):
+        if not osd_list:
             return
-        self._azimuth.setText(f"{self._pose.azimuth_angle:.2f}")
-        self._pitch.setText(f"{self._pose.pitch_angle:.2f}")
-        self._roll.setText(f"{self._pose.roll_angle:.2f}")
-        self._height.setText(f"{self._pose.height:.2f}")
+        self._pose_sequence = PoseParser.from_osd_sequence(osd_list, fps)
+        self._pose_list = []
+        self._pose = self._pose_sequence.interpolate_at(0)
+        self._set_fields(self._pose)
+        self.pose_changed.emit(self._pose)
+        self.sequence_loaded.emit(len(osd_list))
+        self._seq_status.setText(f"OSD姿态: {len(osd_list)} 采样点 (插值已就绪)")
+
+    def set_osd_progress(self, current: int, total: int):
+        self._progress.setVisible(True)
+        self._progress.setRange(0, total)
+        self._progress.setValue(current)
+
+    def hide_osd_progress(self):
+        self._progress.setVisible(False)
+
+    # ── 查询 ──────────────────────────────────────────────────
 
     def current_pose(self):
-        return self._pose
+        """返回当前有效姿态：字段值优先，否则返回上次加载的 pose"""
+        return self._build_pose_from_fields() or self._pose
 
     def set_pose(self, pose):
-        """直接设置当前姿态（用于工程加载恢复）"""
-        self._pose = pose
-        self._pose_sequence = [pose]
-        self._update_display()
+        """外部设置姿态（如从视频输入面板同步过来）"""
+        self._set_fields(pose)
+        self._pose_list = [pose]
+        self._pose_sequence = None
 
     def pose_at_index(self, idx: int):
-        """获取姿态序列中第 idx 帧的姿态"""
-        if 0 <= idx < len(self._pose_sequence):
-            return self._pose_sequence[idx]
-        return self._pose_sequence[-1] if self._pose_sequence else None
+        """获取第 idx 帧的姿态 — 通过 PoseSequence 插值"""
+        if self._pose_sequence is not None:
+            return self._pose_sequence.interpolate_at(idx)
+        if 0 <= idx < len(self._pose_list):
+            return self._pose_list[idx]
+        return self._pose_list[-1] if self._pose_list else None
 
     def pose_count(self) -> int:
-        return len(self._pose_sequence)
+        if self._pose_sequence is not None:
+            return len(self._pose_sequence)
+        return len(self._pose_list)
+
+    @property
+    def has_sequence(self) -> bool:
+        return self._pose_sequence is not None or len(self._pose_list) > 0

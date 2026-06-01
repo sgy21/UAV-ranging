@@ -11,9 +11,22 @@ venv/
 # Generated output
 output/
 
+# Debug residuals
+_debug*
+data/_debug*
+
+# Build artifacts
+dist/
+*.exe
+
 # Logs
 logs/
 
 # IDE
 .idea/
 .vscode/
+.trae/
+.claude/
+
+# Pytest
+.pytest_cache/

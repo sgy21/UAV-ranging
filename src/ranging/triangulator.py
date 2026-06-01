@@ -102,6 +102,8 @@ class MultiViewTriangulator:
         slant = float(np.linalg.norm(X_world - cam_t))
         horiz = float(np.linalg.norm(X_world[:2] - cam_t[:2]))
 
+        confidence = self._compute_confidence(reproj_err, max_dist, n)
+
         return {
             "world_coords": X_world,
             "slant_distance": round(slant, 2),
@@ -110,6 +112,68 @@ class MultiViewTriangulator:
             "reprojection_error": round(reproj_err, 2),
             "baseline": round(max_dist, 2),
             "num_frames": n,
+            "confidence": round(confidence, 3),
+        }
+
+    def _compute_confidence(self, reproj_err: float, baseline: float, n_frames: int) -> float:
+        """启发式置信度评分 (0.0~1.0)，基于基线、重投影误差和帧数"""
+        if baseline < 0.1:
+            return 0.0
+        base_score = min(1.0, max(0.0, (baseline - 3.0) / 20.0 + 0.2))
+
+        if reproj_err < 1.0:
+            err_penalty = 0.0
+        elif reproj_err < 3.0:
+            err_penalty = (reproj_err - 1.0) / 2.0 * 0.3
+        else:
+            err_penalty = 0.3 + (reproj_err - 3.0) / 10.0
+
+        frame_bonus = min(0.15, (n_frames - 2) * 0.01)
+        return min(1.0, max(0.0, base_score - err_penalty + frame_bonus))
+
+    def solve_single_frame(self, pose: DronePose, pixel: Tuple[float, float]) -> dict:
+        """单帧退化为地面交会（有效帧不足时的 fallback）。
+
+        基于射线-地平面交点计算距离，返回与 solve() 兼容的结果格式。
+        """
+        u, v = self._undistort(*pixel)
+        R_gimbal = Rotation.from_euler(
+            'ZXY',
+            [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle],
+            degrees=True,
+        ).as_matrix()
+        R = R_gimbal @ self.camera_params.extrinsic_rotation
+        world_vec = R @ np.array([
+            (u - self.camera_params.cx) / self.camera_params.fx,
+            (v - self.camera_params.cy) / self.camera_params.fy,
+            1.0,
+        ])
+        if world_vec[2] >= -1e-6:
+            return {
+                "world_coords": np.array([0.0, 0.0, 0.0]),
+                "slant_distance": -1.0,
+                "horizontal_distance": -1.0,
+                "height_diff": 0.0,
+                "reprojection_error": 0.0,
+                "baseline": 0.0,
+                "num_frames": 1,
+                "confidence": 0.0,
+                "is_single_frame": True,
+            }
+        t = self._agl(pose) / (-world_vec[2])
+        tw = t * world_vec
+        sd = float(np.linalg.norm(tw))
+        hd = float(np.linalg.norm(tw[:2]))
+        return {
+            "world_coords": tw,
+            "slant_distance": round(sd, 2),
+            "horizontal_distance": round(hd, 2),
+            "height_diff": round(self._agl(pose), 2),
+            "reprojection_error": 0.0,
+            "baseline": 0.0,
+            "num_frames": 1,
+            "confidence": 0.15,
+            "is_single_frame": True,
         }
 
     def refine(self, frames: List[dict], initial_X: Optional[np.ndarray] = None,
@@ -213,10 +277,11 @@ class MultiViewTriangulator:
 
         # 仅用 inlier 帧重做一次 solve
         inlier_frames = [frames[i] for i in range(len(frames)) if inlier_mask[i]]
+        inlier_ratio = len(inlier_frames) / len(frames)
         if len(inlier_frames) >= 2 and len(inlier_frames) < len(frames):
             refined = self.solve(inlier_frames)
             if refined:
-                refined["num_frames"] = len(inlier_frames)
+                refined["inlier_ratio"] = round(inlier_ratio, 3)
                 refined["outliers_removed"] = len(frames) - len(inlier_frames)
                 return refined
 
@@ -230,6 +295,8 @@ class MultiViewTriangulator:
                             for f in frames])
         baseline = float(np.max(np.linalg.norm(all_pos - cam_t0, axis=1)))
 
+        confidence = self._compute_confidence(err_mean, baseline, len(frames))
+
         return {
             "world_coords": X,
             "slant_distance": round(slant, 2),
@@ -238,4 +305,6 @@ class MultiViewTriangulator:
             "reprojection_error": round(err_mean, 2),
             "baseline": round(baseline, 2),
             "num_frames": len(frames),
+            "confidence": round(confidence, 3),
+            "inlier_ratio": 1.0,
         }

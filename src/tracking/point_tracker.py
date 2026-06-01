@@ -78,13 +78,22 @@ class PointTracker:
         den = np.sqrt(np.sum((self._ref_template - mu_t)**2) * np.sum((patch - mu_p)**2))
         return float(num / den) if den > 1e-10 else 0.0
 
-    def track(self, frame: np.ndarray, frame_idx: int) -> TrackState:
+    def track(self, frame: np.ndarray, frame_idx: int,
+              gray: np.ndarray | None = None) -> TrackState:
         """主跟踪方法：LK → 质量评分 → 返回跟踪状态。
+
+        Args:
+            gray: 预计算的灰度图，传入时跳过 cvtColor，节省多 tracker 共享时的冗余转换
 
         Returns:
             TrackState，其中 quality < 0 表示跟踪丢失
         """
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        if gray is not None:
+            pass
+        elif frame.ndim == 3:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = frame
         h, w = gray.shape
 
         # 1. LK 光流
@@ -232,3 +241,18 @@ class PointTracker:
         self._prev_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         self._prev_pt = np.array([[pixel]], dtype=np.float32)
         self._lost_count = 0
+
+    def try_recover(self, frame: np.ndarray) -> bool:
+        """死 tracker 恢复：全图 NCC 搜索原模板，匹配成功则重新初始化"""
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        if gray.shape[0] < self._ref_template.shape[0] or gray.shape[1] < self._ref_template.shape[1]:
+            return False
+        result = cv2.matchTemplate(gray, self._ref_template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        if max_val < 0.4:
+            return False
+        cx = max_loc[0] + self._ref_template.shape[1] // 2
+        cy = max_loc[1] + self._ref_template.shape[0] // 2
+        self.reinit_at(frame, (cx, cy))
+        self._predict_only = 0
+        return True

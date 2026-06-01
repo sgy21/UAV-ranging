@@ -1,1 +1,1 @@
-from src.tracking.point_tracker import PointTracker, TrackState
+from .point_tracker import PointTracker, TrackState

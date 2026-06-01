@@ -69,6 +69,9 @@ class VideoWorker(QThread):
     def fps(self) -> float:
         return self._fps
 
+    def is_playing(self) -> bool:
+        return self._running and not self._paused
+
     def toggle_pause(self):
         self._paused = not self._paused
         return self._paused

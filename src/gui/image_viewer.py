@@ -85,6 +85,16 @@ class ImageViewer(QGraphicsView):
         self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
         self._redraw_markers()
 
+    def update_frame(self, image: np.ndarray):
+        """快速刷新视频帧 — 不 clear scene，不 fitInView，仅替换 pixmap"""
+        h, w = image.shape[:2]
+        if (w, h) != self._image_shape:
+            self.load_image(image)
+            return
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.tobytes(), w, h, w * 3, QImage.Format.Format_RGB888)
+        self._pixmap_item.setPixmap(QPixmap.fromImage(qimg))
+
     @property
     def image_shape(self) -> tuple[int, int] | None:
         """当前加载图像的实际分辨率 (w, h)，无图像时返回 None"""
