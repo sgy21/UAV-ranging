@@ -8,9 +8,12 @@
 
 import os
 import re
+import logging
 import numpy as np
 import cv2
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 # 确保 ONNX Runtime GPU 能找到 CUDA/cuDNN DLL
 _CUDNN_BIN = r'C:\Users\27695\Desktop\66\venv\Lib\site-packages\nvidia\cudnn\bin'
@@ -19,8 +22,8 @@ for _d in [_CUDNN_BIN, _CUBLAS_BIN]:
     if os.path.isdir(_d):
         try:
             os.add_dll_directory(_d)
-        except Exception:
-            pass
+        except (OSError, AttributeError) as e:
+            logger.debug("add_dll_directory skipped for %s: %s", _d, e)
 
 
 class OSDExtractor:

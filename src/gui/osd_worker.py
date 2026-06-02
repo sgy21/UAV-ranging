@@ -1,8 +1,11 @@
 """后台线程 — 从视频批量提取 OSD 姿态数据"""
+import logging
 from PySide6.QtCore import QThread, Signal
 import cv2
 import time
 from src.pose.osd_extractor import OSDExtractor
+
+logger = logging.getLogger(__name__)
 
 
 class OSDWorker(QThread):
@@ -53,8 +56,8 @@ class OSDWorker(QThread):
                 data = extractor.extract(frame)
                 data["frame_idx"] = frame_idx
                 results.append(data)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("OSD 提取失败 frame=%d: %s", frame_idx, e)
 
             processed += 1
             self.progress.emit(processed, total_samples)

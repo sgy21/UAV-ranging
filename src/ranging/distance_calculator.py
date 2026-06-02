@@ -68,6 +68,9 @@ class DistanceCalculator:
 
     def _world_ray(self, pose: ImagePose, u: float, v: float) -> tuple[np.ndarray, float, bool]:
         """世界坐标系射线-地平面求交。返回 (world_vec, t, valid)。valid=False 表示无地面交点。"""
+        # A4: AGL=0 显式无效, 避免 t=0 静默假阳
+        if self._agl(pose) <= 0:
+            return np.zeros(3), -1.0, False
         x_cam = (u - self.camera_params.cx) / self.camera_params.fx
         y_cam = (v - self.camera_params.cy) / self.camera_params.fy
         R = self._build_world_rotation(pose)
@@ -77,15 +80,24 @@ class DistanceCalculator:
         t = self._agl(pose) / (-world_vec[2])
         return world_vec, t, True
 
-    def _estimate_uncertainty(self, pose: ImagePose, u: float, v: float) -> float:
-        """像素扰动 + 高度误差传播，估算距离不确定度 (m, 1σ)。
+    def _estimate_uncertainty(self, pose: ImagePose, u: float, v: float) -> dict:
+        """像素扰动 + 姿态扰动 + 高度误差传播，估算距离不确定度分项 (m, 1σ)。
 
-        95% 置信区间约 ±2σ（假设近似正态分布）。
+        Returns:
+            {sigma_pixel, sigma_attitude, sigma_height, sigma_total}
+            95% 置信区间约 ±2σ_total（假设各分量独立近似正态）。
+
+        物理意义:
+          sigma_pixel  — 像素定位误差 1px 引起的距离误差
+          sigma_attitude — 俯仰角 0.1° 抖动引起的距离误差
+          sigma_height — 测高 1.5m 误差按 d/h 比例传播
+          sigma_total  — RSS 合成（独立性假设下）
         """
         d_ref = self.compute_slant_range(pose, u, v)
         if d_ref is None:
-            return 0.0
-        # 8 方向像素扰动 (原 4 方向 + 对角线)
+            return {"sigma_pixel": 0.0, "sigma_attitude": 0.0,
+                    "sigma_height": 0.0, "sigma_total": 0.0}
+        # 8 方向像素扰动 (1px)
         eps = 1.0
         directions = [(eps, 0), (-eps, 0), (0, eps), (0, -eps),
                       (eps, eps), (eps, -eps), (-eps, eps), (-eps, -eps)]
@@ -95,9 +107,25 @@ class DistanceCalculator:
             if d is not None:
                 ds.append(abs(d - d_ref))
         sigma_pixel = float(np.mean(ds)) if ds else 0.0
+        # 姿态扰动: pitch 抖动 0.1° 引起的距离变化
+        perturbed = ImagePose(
+            azimuth_angle=pose.azimuth_angle,
+            pitch_angle=pose.pitch_angle + 0.1,
+            roll_angle=pose.roll_angle,
+            height=pose.height,
+        )
+        d_att = self.compute_slant_range(perturbed, u, v)
+        sigma_attitude = abs(d_att - d_ref) if d_att is not None else 0.0
+        # 高度误差 1.5m 按 d/h 比例传播
         agl = self._agl(pose)
         sigma_height = d_ref / agl * 1.5 if agl > 0 else 0.0
-        return float(np.sqrt(sigma_pixel ** 2 + sigma_height ** 2))
+        sigma_total = float(np.sqrt(sigma_pixel ** 2 + sigma_attitude ** 2 + sigma_height ** 2))
+        return {
+            "sigma_pixel": round(sigma_pixel, 3),
+            "sigma_attitude": round(sigma_attitude, 3),
+            "sigma_height": round(sigma_height, 3),
+            "sigma_total": round(sigma_total, 3),
+        }
 
     def compute_slant_range(self, pose: ImagePose, u: float, v: float) -> float | None:
         """核心方法 — 计算从相机到射线-地平面交点的斜距。
@@ -121,7 +149,9 @@ class DistanceCalculator:
         if not valid:
             return {"valid": False, "slant_distance": -1.0, "horizontal_distance": -1.0,
                     "height_diff": round(self._agl(pose), 2),
-                    "target_world_coords": (0.0, 0.0, 0.0), "uncertainty": 0.0}
+                    "target_world_coords": (0.0, 0.0, 0.0), "uncertainty": 0.0,
+                    "uncertainty_breakdown": {"sigma_pixel": 0.0, "sigma_attitude": 0.0,
+                                              "sigma_height": 0.0, "sigma_total": 0.0}}
 
         tw = t * world_vec
         sd = float(np.linalg.norm(tw))
@@ -134,7 +164,8 @@ class DistanceCalculator:
             "horizontal_distance": round(hd, 2),
             "height_diff": round(self._agl(pose), 2),
             "target_world_coords": (round(tw[0], 2), round(tw[1], 2), round(-self._agl(pose), 2)),
-            "uncertainty": round(uncertainty, 2),
+            "uncertainty": round(uncertainty["sigma_total"], 2),
+            "uncertainty_breakdown": uncertainty,
         }
 
     def calculate_geometric_projection(self, pose: ImagePose, point: tuple[int, int]) -> float:
