@@ -1,9 +1,14 @@
 """主窗口 — 左固定控制面板 + 右内容区 (业务逻辑委托至 src/core/)"""
 import json
+import logging
 import math
 import sys
 from datetime import datetime
 from pathlib import Path
+
+from src.utils.logger import get_logger, log_event, bind_context, clear_context
+
+logger = get_logger(__name__)
 
 from PySide6.QtWidgets import (
     QMainWindow, QSplitter, QTabWidget, QToolBar,
@@ -41,7 +46,8 @@ from src.gui.osd_worker import OSDWorker
 from src.gui.tracking_worker import TrackingWorker
 from src.gui.distance_chart import DistanceChart
 
-from src.pose.osd_extractor import OSDExtractor
+from src.pose.osd_extractor import OSDExtractor, OSDPreprocessor, OSDLookup
+from PySide6.QtCore import QThread
 
 LEFT_WIDTH = 280
 PROJECT_ROOT = Path(sys._MEIPASS) if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent.parent.parent
@@ -94,10 +100,14 @@ class CalibPointDialog(QDialog):
             lat = float(self._lat_edit.text())
             lon = float(self._lon_edit.text())
             alt = float(self._alt_edit.text())
-        except ValueError:
+        except ValueError as e:
+            logger.warning("event=gps_parse_failed lat=%s lon=%s alt=%s err=%s",
+                           self._lat_edit.text(), self._lon_edit.text(),
+                           self._alt_edit.text(), e)
             QMessageBox.warning(self, "错误", "经纬高必须为数字")
             return
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            logger.warning("event=gps_range_invalid lat=%s lon=%s", lat, lon)
             QMessageBox.warning(self, "错误", "经纬度超出范围")
             return
         self._result = (name, lat, lon, alt, self._desc_edit.text().strip())
@@ -116,6 +126,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("无人机选点测距系统")
         self.resize(1400, 850)
+        logger.info("event=app_started pid=%d", __import__("os").getpid())
 
         self._base_camera: CameraParams | None = None
         self._active_camera: CameraParams | None = None
@@ -143,6 +154,9 @@ class MainWindow(QMainWindow):
 
         self._osd_worker: OSDWorker | None = None
         self._osd_extractor: OSDExtractor | None = None
+        self._osd_lookup: OSDLookup | None = None  # P0.1: 查表读 OSD
+        self._osd_preprocessor: OSDPreprocessor | None = None
+        self._osd_preprocess_thread: QThread | None = None
         self._osd_extracting: bool = False
         self._camera_gps: GeodeticCoord | None = None
         self._selected_row: int = -1
@@ -578,6 +592,8 @@ class MainWindow(QMainWindow):
         self._viewer.hover_moved.connect(self._on_hover_moved)
         self._camera_panel.params_changed.connect(self._on_camera_changed)
         self._pose_panel.pose_changed.connect(self._on_pose_changed)
+        # P0.3: PosePanel 的地面高程变化, 同步到 main_window 并重算
+        self._pose_panel._input_ground_elev.editingFinished.connect(self._sync_ground_elevation_from_panel)
         self._results_panel.clear_requested.connect(self._clear_all)
         self._results_panel.export_requested.connect(self._export_csv)
         self._results_panel.row_selected.connect(self._on_table_row_selected)
@@ -619,7 +635,9 @@ class MainWindow(QMainWindow):
             self._camera_panel.load_from_config(self._base_camera)
             self._sync_camera_to_image()
             self._status_label.setText("相机配置已加载 | 请打开图片/视频文件，然后加载姿态文件")
+            logger.info("event=default_config_loaded path=config/camera.yaml")
         except Exception as e:
+            logger.error("event=default_config_load_failed err=%s", e)
             self._status_label.setText(f"配置加载失败: {e}")
 
     def _sync_camera_to_image(self):
@@ -653,8 +671,12 @@ class MainWindow(QMainWindow):
         if not path: return
         img = cv2.imread(path)
         if img is None:
+            logger.error("event=image_load_failed path=%s", path)
             QMessageBox.warning(self, "错误", f"无法加载图片: {path}")
             return
+        bind_context(media=path)
+        log_event(logger, logging.INFO, "image_loaded",
+                  path=path, height=img.shape[0], width=img.shape[1])
         self._stop_video_worker()
         self._image_path = path
         self._is_video_mode = False
@@ -683,7 +705,8 @@ class MainWindow(QMainWindow):
         try:
             with open(json_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-        except Exception:
+        except Exception as e:
+            logger.warning("event=param_json_parse_failed path=%s err=%s", json_path, e)
             return
 
         # 如果是列表 → PoseSequence 格式 → 委托 load_pose_file
@@ -729,6 +752,7 @@ class MainWindow(QMainWindow):
         if not path: return
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():
+            logger.error("event=video_open_failed path=%s", path)
             QMessageBox.warning(self, "错误", f"无法打开视频: {path}")
             return
         ret, frame = cap.read()
@@ -736,8 +760,12 @@ class MainWindow(QMainWindow):
         fps = cap.get(cv2.CAP_PROP_FPS) or 30
         cap.release()
         if not ret:
+            logger.error("event=video_first_frame_failed path=%s", path)
             QMessageBox.warning(self, "错误", "无法读取视频帧")
             return
+        bind_context(media=path)
+        log_event(logger, logging.INFO, "video_loaded",
+                  path=path, total_frames=total, fps=round(fps, 2))
         self._video_path = path
         self._is_video_mode = True
         self._video_total_frames = total
@@ -759,6 +787,9 @@ class MainWindow(QMainWindow):
         self._try_load_param_file(path)  # 复用图片模式的二级查找（同名 JSON → data/json/）
 
         self._btn_extract_osd.setEnabled(True)
+
+        # P0.2: 启动 OSD 预处理器 (后台扫描, 写 sidecar JSON)
+        self._start_osd_preprocessor(path)
         self._lbl_osd_status.setText("")
         self._update_status()
         self._tabs.setCurrentWidget(self._results_panel)
@@ -778,7 +809,9 @@ class MainWindow(QMainWindow):
             with open(path, 'w', encoding='utf-8-sig') as f:
                 f.write(self._results_panel.to_csv())
             self._status_label.setText(f"结果已导出: {path}")
+            logger.info("event=csv_exported path=%s", path)
         except Exception as e:
+            logger.error("event=csv_export_failed path=%s err=%s", path, e)
             QMessageBox.warning(self, "错误", f"导出失败: {e}")
 
     # ═══════════════════════════════════════════════════════════════
@@ -826,6 +859,7 @@ class MainWindow(QMainWindow):
             annotated = self._viewer.render_annotated()
             cv2.imwrite(str(img_path), annotated)
         except Exception as e:
+            logger.error("event=annotated_img_save_failed path=%s err=%s", img_path, e)
             QMessageBox.warning(self, "错误", f"保存标注图片失败: {e}")
             return
 
@@ -844,7 +878,10 @@ class MainWindow(QMainWindow):
         try:
             save_project_json(project, json_path)
             self._status_label.setText(f"结果已保存: {base_name}.json  +  {base_name}.png")
+            logger.info("event=project_saved json=%s img=%s points=%d",
+                        json_path, img_path, len(self._results))
         except Exception as e:
+            logger.error("event=project_save_failed json=%s err=%s", json_path, e)
             QMessageBox.warning(self, "错误", f"保存失败: {e}")
 
     def _load_project(self):
@@ -854,8 +891,11 @@ class MainWindow(QMainWindow):
             with open(path, 'r', encoding='utf-8') as f:
                 proj = json.load(f)
         except Exception as e:
+            logger.error("event=project_load_failed path=%s err=%s", path, e)
             QMessageBox.warning(self, "错误", f"读取失败: {e}")
             return
+        bind_context(project=path)
+        logger.info("event=project_loaded path=%s", path)
 
         ver = proj.get("version", (proj.get("meta", {}) or {}).get("version", ""))
         is_v13 = ver in ("1.3", "1.4")
@@ -1256,6 +1296,7 @@ class MainWindow(QMainWindow):
         return self._pose.height - self._ground_elevation
 
     def _on_points_cleared(self):
+        logger.info("event=points_cleared prev_count=%d", len(self._results))
         self._results.clear(); self._results_panel.clear()
 
     def _on_point_removed(self, idx: int):
@@ -1327,7 +1368,8 @@ class MainWindow(QMainWindow):
     def _parse_float(self, le: QLineEdit) -> float | None:
         try:
             return float(le.text().strip())
-        except ValueError:
+        except ValueError as e:
+            logger.debug("event=float_parse_failed text=%r err=%s", le.text(), e)
             return None
 
     def _on_camera_gps_changed(self):
@@ -1529,6 +1571,21 @@ class MainWindow(QMainWindow):
         return data
 
     def _get_current_pose(self):
+        # P1: 视频模式 + OSDLookup 就绪 → 查表 (含插值, < 1ms)
+        if self._is_video_mode and self._osd_lookup is not None and self._osd_lookup.has_data():
+            cached = self._osd_lookup.get_pose_at(self._video_frame_idx)
+            if cached is not None and any(cached.get(k) is not None
+                                          for k in ("azimuth_angle", "pitch_angle", "roll_angle")):
+                from src.pose.pose_model import DronePose
+                # 用户手动改的高度优先
+                panel = self._pose_panel.current_pose()
+                height = panel.height if (panel and panel.height > 0) else (cached.get("height") or 0.0)
+                return DronePose(
+                    azimuth_angle=cached.get("azimuth_angle") or 0.0,
+                    pitch_angle=cached.get("pitch_angle") or 0.0,
+                    roll_angle=cached.get("roll_angle") or 0.0,
+                    height=height,
+                )
         # 视频模式 + PoseSequence → 帧插值
         if self._is_video_mode and self._pose_panel.pose_count() > 0:
             return self._pose_panel.pose_at_index(self._video_frame_idx)
@@ -1619,10 +1676,18 @@ class MainWindow(QMainWindow):
         self._pose = pose; self._update_status()
         self._update_selection_mode_state()
 
+    def _sync_ground_elevation_from_panel(self):
+        """PosePanel 地面高程变化 → 同步到 self._ground_elevation + 重算结果。"""
+        self._ground_elevation = self._pose_panel.ground_elevation()
+        self._update_status()
+        self._recalculate_results()
+
     def _on_ground_elevation_changed(self):
         try:
             self._ground_elevation = float(self._input_ground_elev._input.text())
-        except ValueError:
+        except ValueError as e:
+            logger.debug("event=ground_elev_parse_failed text=%r err=%s",
+                         self._input_ground_elev._input.text(), e)
             self._ground_elevation = 0.0
         if self._calculator:
             self._calculator.ground_elevation = self._ground_elevation
@@ -1631,7 +1696,9 @@ class MainWindow(QMainWindow):
     def _on_zoom_changed(self):
         try:
             self._zoom_factor = float(self._input_zoom._input.text())
-        except ValueError:
+        except ValueError as e:
+            logger.debug("event=zoom_parse_failed text=%r err=%s",
+                         self._input_zoom._input.text(), e)
             self._zoom_factor = 1.0
         if self._zoom_factor <= 0:
             self._zoom_factor = 1.0
@@ -1647,6 +1714,9 @@ class MainWindow(QMainWindow):
             self._status_label.setText("缺少姿态数据，无法重算"); return
         self._sync_camera_to_image()
         new_results = recalculate_results(self._calculator, pose, self._selected_points, self._results)
+        log_event(logger, logging.INFO, "results_recalculated",
+                  n_points=len(new_results),
+                  valid=sum(1 for r in new_results if r.get("valid")))
         # 保留 GPS 数据
         for i in range(len(new_results)):
             saved_gps = self._results_panel.get_row_gps(i)
@@ -1717,7 +1787,8 @@ class MainWindow(QMainWindow):
                     json.dump(results, f, ensure_ascii=False, indent=2)
                 self._status_label.setText(
                     f"OSD 姿态已提取: {len(results)} 采样点 | 已保存至 {json_path.name}")
-            except Exception:
+            except Exception as e:
+                logger.error("event=osd_save_failed path=%s err=%s", json_path, e)
                 self._status_label.setText(
                     f"OSD 姿态已提取: {len(results)} 采样点 | 保存文件失败")
 
@@ -1746,6 +1817,87 @@ class MainWindow(QMainWindow):
             self._osd_worker.wait()
             self._osd_worker = None
         self._osd_extracting = False
+
+    # ── P0.1 OSD 预处理器管理 ────────────────────────────────
+
+    def _start_osd_preprocessor(self, video_path: str):
+        """启动后台预处理: 扫描整段视频, 写 sidecar JSON。
+
+        如果已有缓存, 直接加载; 否则启动 QThread 跑 OSDPreprocessor。
+        """
+        from src.pose.osd_extractor import OSDPreprocessor as _OSP
+        cache_path = _OSP.cache_path_for(video_path)
+        if Path(cache_path).exists():
+            try:
+                self._osd_lookup = OSDLookup(cache_path)
+                meta = self._osd_lookup.meta
+                self._status_label.setText(
+                    f"OSD 缓存已加载 ({meta.get('samples_extracted', '?')} 帧中值, "
+                    f"步长 {meta.get('stride', '?')}, "
+                    f"上次提取 {meta.get('extracted_at', '?')[:10]})")
+                return
+            except (OSError, json.JSONDecodeError) as e:
+                logger.warning("OSD cache load failed, will re-extract: %s", e)
+
+        # 启动后台线程
+        self._osd_preprocess_thread = QThread(self)
+        worker = _OSP(video_path)
+        worker.moveToThread(self._osd_preprocess_thread)
+        self._osd_preprocess_thread.started.connect(worker.run)
+        self._osd_preprocess_thread.finished.connect(
+            lambda: self._on_osd_preprocess_finished(cache_path, worker))
+        self._osd_preprocessor = worker
+        self._osd_preprocess_thread.start()
+        self._status_label.setText("OSD 提取中 (高精度模式) — 可继续浏览, 完成后自动就绪")
+
+    def _on_osd_preprocess_finished(self, cache_path: str, worker):
+        """预处理完成, 加载 cache。"""
+        self._osd_preprocessor = None
+        if self._osd_preprocess_thread is not None:
+            self._osd_preprocess_thread = None
+        if not Path(cache_path).exists():
+            self._status_label.setText("OSD 提取失败 (查看日志)")
+            return
+        try:
+            self._osd_lookup = OSDLookup(cache_path)
+            meta = self._osd_lookup.meta
+            msg = f"OSD 已就绪 ({meta.get('samples_extracted', '?')} 采样, "
+            if meta.get("cancelled"):
+                msg += "用户取消, 部分就绪) — "
+            else:
+                msg += f"用时 {meta.get('elapsed_seconds', '?')}s) — "
+            msg += "PosePanel 现可显示海拔/经纬度"
+            self._status_label.setText(msg)
+            # 立即把当前帧的姿态刷新到 PosePanel
+            self._refresh_pose_from_lookup()
+        except (OSError, json.JSONDecodeError) as e:
+            logger.error("OSD cache load after preprocess failed: %s", e)
+            self._status_label.setText("OSD 缓存加载失败")
+
+    def _refresh_pose_from_lookup(self):
+        """按当前 video frame_idx 从 OSDLookup 查姿态, 同步到 PosePanel。
+        不覆盖用户手动修改的字段 (高度)。
+        """
+        if self._osd_lookup is None or not self._osd_lookup.has_data():
+            return
+        pose = self._osd_lookup.get_pose_at(self._video_frame_idx)
+        if pose is None:
+            return
+        # 只在 PosePanel 当前高度 = 0 时才用 OSD 高度, 避免覆盖用户输入
+        cur = self._pose_panel.current_pose()
+        if cur is None or cur.height <= 0:
+            if pose.get("height") is not None and pose["height"] > 0:
+                self._input_height.setText(f"{pose['height']:.1f}")
+        # 角度/变焦总是覆盖 (OCR 比手输更准)
+        if pose.get("azimuth_angle") is not None:
+            self._input_azimuth.setText(f"{pose['azimuth_angle']:.2f}")
+        if pose.get("pitch_angle") is not None:
+            self._input_pitch.setText(f"{pose['pitch_angle']:.2f}")
+        if pose.get("roll_angle") is not None:
+            self._input_roll.setText(f"{pose['roll_angle']:.2f}")
+        if pose.get("zoom") is not None and pose["zoom"] > 0:
+            self._input_zoom._input.setText(f"{pose['zoom']:.2f}")
+        self._pose = self._pose_panel.current_pose()
         self._pose_panel.hide_osd_progress()
 
     def _on_extract_osd_clicked(self):
@@ -1785,9 +1937,7 @@ class MainWindow(QMainWindow):
                 self._on_zoom_changed()
             return pose
         except Exception as e:
-            import logging
-            logging.getLogger(__name__).warning(
-                "实时 OCR 提取姿态失败: %s", e, exc_info=True)
+            logger.warning("event=realtime_ocr_failed err=%s", e, exc_info=True)
             self._status_label.setText(f"OCR 识别失败 — {e}")
             return None
 
@@ -1909,7 +2059,9 @@ class MainWindow(QMainWindow):
         self._video_worker = VideoWorker(path)
         self._video_worker.frame_ready.connect(self._on_video_frame)
         self._video_worker.finished.connect(self._on_video_finished)
-        self._video_worker.error.connect(lambda e: QMessageBox.warning(self, "视频错误", e))
+        self._video_worker.error.connect(
+            lambda e: (logger.error("event=video_decode_error err=%s", e),
+                       QMessageBox.warning(self, "视频错误", e)))
         self._video_worker.pause()
         self._video_worker.start()
 
@@ -1951,6 +2103,8 @@ class MainWindow(QMainWindow):
         if self._video_worker: self._video_worker.seek(frame_idx)
         self._show_frame_at(frame_idx)
         self._try_auto_ocr()
+        # P0.2: 若 OSD 缓存就绪, 按 frame_idx 查姿态 (插值) 并刷新到 PosePanel
+        self._refresh_pose_from_lookup()
 
     def _show_frame_at(self, idx: int):
         if not self._video_path: return
@@ -1969,10 +2123,12 @@ class MainWindow(QMainWindow):
             self._content_splitter.setSizes([int(h * 0.75), int(h * 0.25)])
 
     def closeEvent(self, event):
+        logger.info("event=app_shutting_down")
         # 先停止跟踪线程，再停止视频/OSD worker
         if self._tracking_thread and self._tracking_thread.isRunning():
             self._tracking_thread.quit()
             self._tracking_thread.wait(3000)
         self._stop_video_worker()
         self._stop_osd_worker()
+        clear_context()
         super().closeEvent(event)

@@ -12,6 +12,7 @@ import logging
 import numpy as np
 import cv2
 from typing import Optional
+from src.utils.logger import log_event
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +136,158 @@ class OSDExtractor:
 
         return result
 
+    # ── P0.1 位置锚定 ENH 提取 ────────────────────────────────
+
+    def _ocr_texts_with_box(self, img: np.ndarray) -> list[tuple[str, float, float]]:
+        """返回 [(text, score, cy)], cy 是文本框中心 Y 坐标（用于按行分组）。"""
+        ocr = self._get_ocr()
+        result, _elapse = ocr(img)
+        if not result:
+            return []
+        out = []
+        for box, text, score in result:
+            if score < 0.35:
+                continue
+            text = text.strip()
+            if not text:
+                continue
+            cy = sum(p[1] for p in box) / 4.0
+            out.append((text, float(score), cy))
+        return out
+
+    def _cluster_by_row(self, items: list[tuple[str, float, float]],
+                        row_tol_px: int = 8) -> list[list[tuple[str, float, float]]]:
+        """按 Y 坐标聚类成行（同一行文本 cy 差 < row_tol_px）。"""
+        if not items:
+            return []
+        sorted_items = sorted(items, key=lambda x: x[2])
+        rows: list[list] = []
+        current: list = [sorted_items[0]]
+        for it in sorted_items[1:]:
+            if abs(it[2] - current[-1][2]) <= row_tol_px:
+                current.append(it)
+            else:
+                rows.append(current)
+                current = [it]
+        rows.append(current)
+        return rows
+
+    def _first_number_in_row(self, row: list[tuple[str, float, float]]) -> float | None:
+        """从一行 OCR 文本中取第一个有效浮点数。"""
+        for text, _, _ in row:
+            nums = re.findall(r'[+-]?\d+\.\d+|[+-]?\d+', text)
+            if nums:
+                try:
+                    return float(nums[0])
+                except ValueError:
+                    continue
+        return None
+
+    def extract_top_left_anchored(self, frame: np.ndarray) -> dict:
+        """P0.1 位置锚定 ENH 提取。
+
+        假设 DYT OSD 布局固定（从顶到底）:
+          Row 1: VL-MAG ... (忽略)
+          Row 2: E <lat_value>  → 经度 (DYT 标签是 E, 实际是 longitude, 见下面说明)
+          Row 3: N <lon_value>  → 纬度
+          Row 4: H <alt_value>  → 海拔
+
+        DYT 地面站使用 E/N/H 指代 WGS84 经纬高, 但与地图学标准约定相反:
+          OSD "E" = Longitude (经度)
+          OSD "N" = Latitude (纬度)
+          OSD "H" = Altitude (海拔)
+        本函数按位置绑定语义, 不依赖 OCR 正确读出字母标签。
+
+        Returns:
+            {longitude, latitude, height, _confidence}
+        """
+        h, w = frame.shape[:2]
+        x1, y1 = int(w * 0.003), int(h * 0.120)
+        x2, y2 = int(w * 0.130), int(h * 0.199)
+        roi = frame[y1:y2, x1:x2]
+        proc = self._preprocess_top_left(roi)
+        items = self._ocr_texts_with_box(proc)
+        rows = self._cluster_by_row(items)
+
+        result: dict = {"longitude": None, "latitude": None,
+                        "height": None, "_confidence": 0.0}
+
+        # 跳过 Row 1 (VL-MAG 等), 取 Row 2/3/4 → lat/lon/h
+        # DYT 地面站标签: E = latitude, N = longitude, H = altitude
+        if len(rows) >= 4:
+            result["latitude"] = self._first_number_in_row(rows[1])   # OSD "E" (实际是纬度)
+            result["longitude"] = self._first_number_in_row(rows[2])  # OSD "N" (实际是经度)
+            result["height"] = self._first_number_in_row(rows[3])     # OSD "H" (海拔)
+            # 范围宽松验证 (避免中国专属启发式; 仅排除明显错误)
+            def ok(v, lo, hi): return v is not None and -1000 <= v <= 100000
+            n_ok = sum(1 for v in (result["longitude"], result["latitude"], result["height"])
+                       if ok(v, 0, 10000))
+            result["_confidence"] = n_ok / 3.0
+        elif len(rows) >= 3:
+            # 退化: 只有 3 行, 视为 Row 1=VL-MAG, Row 2/3 = ?
+            result["latitude"] = self._first_number_in_row(rows[1])
+            result["height"] = self._first_number_in_row(rows[2])
+            result["_confidence"] = 0.4
+        return result
+
+    def extract_top_left_multiframe(self, frames: list[np.ndarray],
+                                    min_valid: int = 3) -> dict:
+        """P0.1 多帧中值: 对 N 帧独立提取 ENH, 范围验证 + 取每字段中值。
+
+        容错能力: 容忍 <50% 帧单字段失败, 输出仍稳定。
+        min_valid: 至少需要几帧"全字段都成功"才输出 (默认 3 帧)。
+
+        范围验证 (全球合法范围, 排除明显 OCR 拼贴错误):
+          longitude: 0 < x < 180
+          latitude:  0 < y < 90
+          height:    -500 < z < 10000 (m, 覆盖商用无人机)
+        """
+        import numpy as np
+        if not frames:
+            return {"longitude": None, "latitude": None, "height": None, "_confidence": 0.0}
+
+        def valid(key: str, v: float | None) -> bool:
+            if v is None:
+                return False
+            if key == "longitude":
+                return 0.0 <= v <= 180.0
+            if key == "latitude":
+                return 0.0 <= v <= 90.0
+            if key == "height":
+                return -500.0 <= v <= 10000.0
+            return True
+
+        per_frame = [self.extract_top_left_anchored(f) for f in frames]
+        # 先按字段做范围验证, 排除明显错误
+        clean: list[dict] = []
+        for r in per_frame:
+            clean_r = {**r}
+            for k in ("longitude", "latitude", "height"):
+                if not valid(k, r.get(k)):
+                    clean_r[k] = None
+            clean_r["_confidence"] = (
+                sum(1 for k in ("longitude", "latitude", "height") if clean_r[k] is not None) / 3.0
+            )
+            clean.append(clean_r)
+
+        full_frames = [r for r in clean if r["_confidence"] >= 2 / 3]
+        if len(full_frames) < min_valid:
+            return {"longitude": None, "latitude": None, "height": None,
+                    "_confidence": len(full_frames) / max(min_valid, 1) * 0.5}
+
+        def median_field(key: str) -> float | None:
+            vals = [r[key] for r in full_frames if r[key] is not None]
+            if not vals:
+                return None
+            return float(np.median(vals))
+
+        return {
+            "longitude": median_field("longitude"),
+            "latitude": median_field("latitude"),
+            "height": median_field("height"),
+            "_confidence": min(1.0, len(full_frames) / len(frames)),
+        }
+
     # ── 底部状态栏 Row1 (y≈87-90%) ──────────────────────────
 
     # ── 底部状态栏批量提取（单次 OCR） ──────────────────────
@@ -223,3 +376,253 @@ class OSDExtractor:
             "经度": top_left["longitude"] if top_left["longitude"] is not None else 0.0,
         }
         return data
+
+
+# ════════════════════════════════════════════════════════════════════
+# P0.1 预处理器: 把"现场算"转为"查表" — 速度换精度
+# ════════════════════════════════════════════════════════════════════
+
+import json
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
+
+@dataclass
+class CachedFrameOSD:
+    """单帧 OSD 缓存条目。"""
+    frame_idx: int
+    azimuth_angle: float | None
+    pitch_angle: float | None
+    roll_angle: float | None
+    zoom: float | None
+    longitude: float | None
+    latitude: float | None
+    height: float | None
+    confidence: float  # 该帧的多帧中值置信度 (0~1)
+
+
+class OSDPreprocessor:
+    """扫描整段视频, 用多帧中值提取 ENH, 写入 sidecar JSON。
+
+    策略:
+      - 每 stride 帧采一个采样点
+      - 每个采样点取 window 个连续帧, 多帧中值 (提取锚定) 后写入
+      - 可取消
+      - 失败时该字段为 None, 后续由 OSDLookup 线性插值
+
+    默认参数 (速度/精度平衡):
+      - stride=30 (~1.5s @ 20fps)
+      - window=5 (5 帧中值)
+      - 预计 28 分钟视频: ~1134 采样点 × 5 OCR × 1.5s = ~140 分钟
+    """
+
+    CACHE_VERSION = 1
+    DEFAULT_STRIDE = 30
+    DEFAULT_WINDOW = 5
+
+    def __init__(self, video_path: str,
+                 stride: int = DEFAULT_STRIDE,
+                 window: int = DEFAULT_WINDOW):
+        self._path = video_path
+        self._stride = stride
+        self._window = window
+        self._running = False
+        self._cancelled = False
+
+    @staticmethod
+    def cache_path_for(video_path: str) -> str:
+        """sidecar JSON 路径: video.mp4 → video.mp4.osd.json"""
+        return str(Path(video_path).with_suffix(Path(video_path).suffix + ".osd.json"))
+
+    @staticmethod
+    def has_cache(video_path: str) -> bool:
+        return Path(OSDPreprocessor.cache_path_for(video_path)).exists()
+
+    def cancel(self):
+        self._cancelled = True
+        self._running = False
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def run(self) -> str:
+        """扫描整段视频, 返回写入的 cache 路径。"""
+        self._running = True
+        self._cancelled = False
+        cap = cv2.VideoCapture(self._path)
+        if not cap.isOpened():
+            logger.error("video open failed: %s", self._path)
+            self._running = False
+            raise RuntimeError(f"无法打开视频: {self._path}")
+
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 20
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        ext = OSDExtractor(frame_width=w, frame_height=h)
+        ext._get_ocr()  # 预热模型
+
+        cache_path = self.cache_path_for(self._path)
+        entries: list[dict] = []
+        sample_count = total // self._stride + 1
+        t0 = time.time()
+        processed = 0
+
+        try:
+            for sample_idx in range(sample_count):
+                if self._cancelled:
+                    logger.info("osd preprocessing cancelled at sample %d/%d",
+                                sample_idx, sample_count)
+                    break
+
+                center_frame_idx = sample_idx * self._stride
+                # 收集 window 个连续帧 (尽量在 center 周围)
+                start = max(0, center_frame_idx - self._window // 2)
+                frames: list[np.ndarray] = []
+                for f_idx in range(start, start + self._window):
+                    if f_idx >= total:
+                        break
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                    ret, frame = cap.read()
+                    if ret:
+                        frames.append(frame)
+
+                if not frames:
+                    continue
+
+                # 多帧提取: 底栏 (角度+变焦) 用单帧已足够稳定;
+                # 左上角 ENH 用多帧中值
+                ref = ext.extract(frames[0])
+                enh = ext.extract_top_left_multiframe(frames, min_valid=2)
+
+                entry = {
+                    "frame_idx": center_frame_idx,
+                    "azimuth_angle": ref["姿态"]["azimuth_angle"],
+                    "pitch_angle": ref["姿态"]["pitch_angle"],
+                    "roll_angle": ref["姿态"]["roll_angle"],
+                    "zoom": ref["参数"]["变焦倍数"],
+                    "longitude": enh["longitude"],
+                    "latitude": enh["latitude"],
+                    "height": enh["height"],
+                    "confidence": round(enh["_confidence"], 3),
+                }
+                entries.append(entry)
+                processed += 1
+
+            meta = {
+                "version": self.CACHE_VERSION,
+                "video": Path(self._path).name,
+                "video_path": self._path,
+                "video_fps": fps,
+                "total_frames": total,
+                "video_width": w,
+                "video_height": h,
+                "extraction_method": "multi_frame_median",
+                "window_size": self._window,
+                "stride": self._stride,
+                "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "elapsed_seconds": round(time.time() - t0, 2),
+                "samples_extracted": processed,
+                "samples_requested": sample_count,
+                "cancelled": self._cancelled,
+                "frames": entries,
+            }
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+
+            log_event(logger, logging.INFO, "osd_cache_written",
+                      path=cache_path, samples=processed,
+                      cancelled=self._cancelled,
+                      elapsed_s=round(time.time() - t0, 2))
+            return cache_path
+        finally:
+            cap.release()
+            self._running = False
+
+
+class OSDLookup:
+    """查表 — 按 frame_idx 查 OSD 缓存, 缺失字段线性插值。
+
+    加载:  OSDLookup(path_to_cache_json)
+    使用:  pose = lookup.get_pose_at(frame_idx)  # < 1ms
+    """
+
+    def __init__(self, cache_path: str):
+        with open(cache_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        self._meta = meta
+        self._frames: list[dict] = meta["frames"]
+
+    @property
+    def meta(self) -> dict:
+        return self._meta
+
+    def has_data(self) -> bool:
+        return bool(self._frames)
+
+    def get_pose_at(self, frame_idx: int) -> dict | None:
+        """查 frame_idx 附近的姿态, 缺失字段线性插值。
+
+        Returns:
+            {
+                "azimuth_angle", "pitch_angle", "roll_angle", "zoom",
+                "longitude", "latitude", "height", "confidence"
+            }
+            任一字段为 None 表示该字段无任何有效数据。
+        """
+        if not self._frames:
+            return None
+        frames = self._frames
+
+        # 找最近的两个采样点
+        if frame_idx <= frames[0]["frame_idx"]:
+            return self._copy_entry(frames[0])
+        if frame_idx >= frames[-1]["frame_idx"]:
+            return self._copy_entry(frames[-1])
+
+        # 二分查找
+        lo, hi = 0, len(frames) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if frames[mid]["frame_idx"] <= frame_idx:
+                lo = mid
+            else:
+                hi = mid
+
+        f_lo = frames[lo]
+        f_hi = frames[hi]
+        if f_hi["frame_idx"] == f_lo["frame_idx"]:
+            return self._copy_entry(f_lo)
+
+        # 插值权重
+        t = (frame_idx - f_lo["frame_idx"]) / (f_hi["frame_idx"] - f_lo["frame_idx"])
+        out: dict = {"frame_idx": frame_idx, "confidence": 0.0}
+        confs = []
+        for key in ("azimuth_angle", "pitch_angle", "roll_angle", "zoom",
+                    "longitude", "latitude", "height"):
+            v_lo = f_lo.get(key)
+            v_hi = f_hi.get(key)
+            if v_lo is None and v_hi is None:
+                out[key] = None
+            elif v_lo is None:
+                out[key] = v_hi
+                confs.append(f_hi.get("confidence", 0))
+            elif v_hi is None:
+                out[key] = v_lo
+                confs.append(f_lo.get("confidence", 0))
+            else:
+                out[key] = v_lo + (v_hi - v_lo) * t
+                # 权重按置信度
+                c_lo = f_lo.get("confidence", 0)
+                c_hi = f_hi.get("confidence", 0)
+                if c_lo + c_hi > 0:
+                    confs.append((c_lo * (1 - t) + c_hi * t))
+        out["confidence"] = round(sum(confs) / len(confs), 3) if confs else 0.0
+        return out
+
+    @staticmethod
+    def _copy_entry(entry: dict) -> dict:
+        return {k: entry.get(k) for k in
+                ("azimuth_angle", "pitch_angle", "roll_angle", "zoom",
+                 "longitude", "latitude", "height", "confidence")}

@@ -1,4 +1,7 @@
 """姿态数据面板 — 文件加载 + PoseSequence 插值 + 手动编辑"""
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QLabel,
     QPushButton, QFileDialog, QGroupBox,
@@ -54,6 +57,16 @@ class PosePanel(QWidget):
         self._input_height.editingFinished.connect(self._on_field_edit)
         form.addRow("高度 (m):", self._input_height)
 
+        # P0.3: 地面高程 (用户输入) + AGL (自动 = 高度 - 地面高程)
+        self._input_ground_elev = QLineEdit("0")
+        self._input_ground_elev.setStyleSheet("font-size: 12px;")
+        self._input_ground_elev.editingFinished.connect(self._on_field_edit)
+        form.addRow("地面高程 (m):", self._input_ground_elev)
+
+        self._lbl_agl = QLabel("AGL: —")
+        self._lbl_agl.setStyleSheet("color: #1976d2; font-size: 12px; font-weight: bold;")
+        form.addRow("", self._lbl_agl)
+
         layout.addWidget(group)
 
         self._seq_status = QLabel("")
@@ -81,6 +94,7 @@ class PosePanel(QWidget):
         pose = self._build_pose_from_fields()
         if pose:
             self._pose = pose
+        self.update_agl_label()
             self.pose_changed.emit(pose)
 
     def _build_pose_from_fields(self) -> DronePose | None:
@@ -92,8 +106,29 @@ class PosePanel(QWidget):
                 roll_angle=float(self._input_roll.text()),
                 height=float(self._input_height.text()),
             )
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as e:
+            logger.warning("event=pose_parse_failed az=%s pitch=%s roll=%s h=%s err=%s",
+                           self._input_azimuth.text(), self._input_pitch.text(),
+                           self._input_roll.text(), self._input_height.text(), e)
             return None
+
+    def ground_elevation(self) -> float:
+        """当前地面高程 (m)。解析失败回退 0。"""
+        try:
+            return float(self._input_ground_elev.text())
+        except (ValueError, TypeError):
+            return 0.0
+
+    def update_agl_label(self):
+        """根据当前 height 与 ground_elevation 更新 AGL 显示。"""
+        try:
+            h = float(self._input_height.text())
+        except (ValueError, TypeError):
+            self._lbl_agl.setText("AGL: —")
+            return
+        ge = self.ground_elevation()
+        agl = h - ge
+        self._lbl_agl.setText(f"AGL: {agl:.1f} m (海拔 {h:.1f} - 地面 {ge:.1f})")
 
     # ── 程序化填充（文件加载 / OSD 提取） ─────────────────────
 
@@ -111,6 +146,7 @@ class PosePanel(QWidget):
             field.setText(f"{value:.2f}")
             field.blockSignals(False)
         self._pose = pose
+        self.update_agl_label()
 
     # ── 文件加载 ──────────────────────────────────────────────
 
@@ -141,8 +177,12 @@ class PosePanel(QWidget):
             self._set_fields(self._pose)
             if self._pose:
                 self.pose_changed.emit(self._pose)
+                logger.info("event=pose_loaded path=%s az=%.2f pitch=%.2f roll=%.2f h=%.2f",
+                            path, self._pose.azimuth_angle, self._pose.pitch_angle,
+                            self._pose.roll_angle, self._pose.height)
             return self._pose is not None
         except Exception as e:
+            logger.error("event=pose_load_failed path=%s err=%s", path, e)
             QMessageBox.warning(self, "加载失败", str(e))
             return False
 
