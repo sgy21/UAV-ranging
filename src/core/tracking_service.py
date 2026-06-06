@@ -39,10 +39,11 @@ def multi_frame_ranging(
     total_frames: int,
     pose_count_fn,  # callable: -> int
 ) -> dict | None:
-    """多帧窗口追踪 + 三角化测距。
+    """多帧窗口追踪 + 三角化 → WorldPointEKF 初始化服务。
 
     从暂停帧 F 前后各 15 帧窗口中收集多视角观测，
-    通过 MultiViewTriangulator 获得比单帧更精确的距离。
+    通过 MultiViewTriangulator 获得初始 3D 世界坐标，
+    喂给 WorldPointEKF 构造函数。在线跟踪阶段由 EKF 主导。
 
     Args:
         pose_at_index_fn: 获取指定帧号的姿态（来自 PosePanel 或 PoseSequence）
@@ -50,7 +51,8 @@ def multi_frame_ranging(
         其他参数同 MainWindow._do_multi_frame_ranging
 
     Returns:
-        dict with triangulation result fields, or None to fallback single-frame
+        dict with triangulation result fields (world_coords 用于 EKF 初始化),
+        or None to fallback single-frame
     """
     if pose_count_fn() == 0 or current_frame is None:
         return None

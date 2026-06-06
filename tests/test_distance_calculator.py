@@ -78,3 +78,46 @@ class TestSlantRange:
         d = calc.compute_slant_range(pose, 960, 540)
         assert d is not None
         assert abs(d - 141.42) < 2.0
+
+
+class TestPoseOffset:
+    """P0.2: 脱靶量修正 — 像素偏离像主点时相机光心平移。"""
+
+    def test_offset_zero_matches_no_offset(self):
+        """x_offset=0 / y_offset=0 时与无 offset 行为完全一致。"""
+        pose_off = ImagePose(azimuth_angle=0, pitch_angle=-45, roll_angle=0,
+                             height=100, x_offset=0.0, y_offset=0.0)
+        pose_no = ImagePose(azimuth_angle=0, pitch_angle=-45, roll_angle=0, height=100)
+        calc = DistanceCalculator(STANDARD_CAMERA, ground_elevation=0)
+        r_off = calc.calculate_distance(pose_off, (960, 540))
+        r_no = calc.calculate_distance(pose_no, (960, 540))
+        assert abs(r_off["slant_distance"] - r_no["slant_distance"]) < 0.01
+        assert abs(r_off["horizontal_distance"] - r_no["horizontal_distance"]) < 0.01
+
+    def test_offset_marks_pose_offset_applied(self):
+        """非零 offset 时返回的 pose_offset_applied=True。"""
+        pose = ImagePose(azimuth_angle=0, pitch_angle=-45, roll_angle=0,
+                         height=100, x_offset=100.0, y_offset=0.0)
+        calc = DistanceCalculator(STANDARD_CAMERA, ground_elevation=0)
+        r = calc.calculate_distance(pose, (960, 540))
+        assert r["pose_offset_applied"] is True
+
+    def test_offset_changes_distance(self):
+        """非零 offset 应改变距离结果（与无 offset 不同）。"""
+        # 像素偏右下 + offset 偏右上：让 y_offset 在世界系下产生高度方向分量
+        pose_no = ImagePose(azimuth_angle=0, pitch_angle=-45, roll_angle=0, height=100)
+        pose_xy = ImagePose(azimuth_angle=0, pitch_angle=-45, roll_angle=0,
+                            height=100, x_offset=240.0, y_offset=240.0)
+        calc = DistanceCalculator(STANDARD_CAMERA, ground_elevation=0)
+        r_no = calc.calculate_distance(pose_no, (1200, 700))
+        r_xy = calc.calculate_distance(pose_xy, (1200, 700))
+        # 0.2m × 2 偏移应让结果与无偏移明显不同
+        assert abs(r_xy["slant_distance"] - r_no["slant_distance"]) > 0.1
+
+    def test_pose_to_dict_roundtrip_preserves_offset(self):
+        """ImagePose.from_dict 应正确反序列化 x_offset/y_offset。"""
+        d = {"azimuth_angle": 10, "pitch_angle": -30, "roll_angle": 0,
+             "height": 50, "x_offset": 25.5, "y_offset": -12.3}
+        p = ImagePose.from_dict(d)
+        assert p.x_offset == 25.5
+        assert p.y_offset == -12.3

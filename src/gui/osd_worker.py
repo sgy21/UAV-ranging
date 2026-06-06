@@ -4,8 +4,9 @@ from PySide6.QtCore import QThread, Signal
 import cv2
 import time
 from src.pose.osd_extractor import OSDExtractor
+from src.utils.logger import get_logger, log_event, bind_context
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class OSDWorker(QThread):
@@ -25,8 +26,10 @@ class OSDWorker(QThread):
         self._running = False
 
     def run(self):
+        bind_context(worker="osd", video=self._path)
         cap = cv2.VideoCapture(self._path)
         if not cap.isOpened():
+            logger.error("event=video_open_failed path=%s", self._path)
             self.error.emit(f"无法打开视频: {self._path}")
             return
 
@@ -38,11 +41,15 @@ class OSDWorker(QThread):
         end = min(end, total_frames - 1)
 
         total_samples = (end - self._start) // self._interval + 1
+        log_event(logger, logging.INFO, "osd_extraction_start",
+                  total_frames=total_frames, width=w, height=h,
+                  interval=self._interval, samples=total_samples)
 
         extractor = OSDExtractor(frame_width=w, frame_height=h)
         self._running = True
         results = []
         processed = 0
+        t0 = time.time()
 
         frame_idx = self._start
         while self._running and frame_idx <= end:
@@ -66,6 +73,9 @@ class OSDWorker(QThread):
         cap.release()
 
         if self._running:
+            log_event(logger, logging.INFO, "osd_extraction_done",
+                      extracted=len(results), elapsed_s=round(time.time() - t0, 2),
+                      total_samples=total_samples)
             self.finished.emit(results)
 
     def cancel(self):

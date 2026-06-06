@@ -5,12 +5,16 @@
 
 姿态假设: R_world_drone = I, 输入角度为吊舱云台姿态。
 """
+import logging
 import numpy as np
 import cv2
 from scipy.spatial.transform import Rotation
 from typing import Optional, List, Tuple
 from src.pose.pose_model import DronePose
 from src.ranging.camera_model import CameraParams
+from src.utils.logger import get_logger, log_event
+
+logger = get_logger(__name__)
 
 
 class MultiViewTriangulator:
@@ -29,6 +33,7 @@ class MultiViewTriangulator:
 
         A2: x_offset/y_offset 文档为像素, 须经内参转为米; 然后叠加 R * offset + t_mount + (0, 0, AGL)。
         """
+        zoom = getattr(pose, 'zoom', 1.0) or 1.0
         R_gimbal = Rotation.from_euler(
             'ZXY',
             [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle],
@@ -36,8 +41,8 @@ class MultiViewTriangulator:
         ).as_matrix()
         R = R_gimbal @ self.camera_params.extrinsic_rotation
         offset_m = R @ np.array([
-            pose.x_offset / self.camera_params.fx,
-            pose.y_offset / self.camera_params.fy,
+            pose.x_offset / (self.camera_params.fx * zoom),
+            pose.y_offset / (self.camera_params.fy * zoom),
             0.0,
         ])
         t = offset_m + R_gimbal @ self.camera_params.extrinsic_translation
@@ -52,18 +57,24 @@ class MultiViewTriangulator:
             degrees=True,
         ).as_matrix()
         R = R_gimbal @ self.camera_params.extrinsic_rotation
-        # A2: x_offset/y_offset 是像素脱靶量, 经内参转为米 (光轴上偏移 0)
+        # 逐帧变焦: 按 pose.zoom 缩放焦距 (先读 zoom, offset 也需一致缩放)
+        zoom = getattr(pose, 'zoom', 1.0) or 1.0
+        # A2: x_offset/y_offset 是像素脱靶量, 经内参转为米 (与 _camera_center 一致)
         offset_m = R @ np.array([
-            pose.x_offset / self.camera_params.fx,
-            pose.y_offset / self.camera_params.fy,
+            pose.x_offset / (self.camera_params.fx * zoom),
+            pose.y_offset / (self.camera_params.fy * zoom),
             0.0,
         ])
         t = offset_m + R_gimbal @ self.camera_params.extrinsic_translation
         t[2] += self._agl(pose)
+        K = self.K.copy() if zoom != 1.0 else self.K
+        if zoom != 1.0:
+            K[0, 0] *= zoom
+            K[1, 1] *= zoom
         P = np.eye(4, dtype=np.float64)
         P[:3, :3] = R
         P[:3, 3] = t
-        return (self.K @ P[:3, :]).astype(np.float64)
+        return (K @ P[:3, :]).astype(np.float64)
 
     def _undistort(self, u: float, v: float) -> Tuple[float, float]:
         pts = np.array([[[u, v]]], dtype=np.float32)
@@ -81,6 +92,8 @@ class MultiViewTriangulator:
                  reprojection_error, baseline, num_frames, or None if failed
         """
         if len(frames) < 2:
+            log_event(logger, logging.WARNING, "triangulation_insufficient_frames",
+                      frames=len(frames))
             return None
 
         # 计算最大基线
@@ -139,6 +152,10 @@ class MultiViewTriangulator:
 
         confidence = self._compute_confidence(reproj_err, max_dist, n)
 
+        log_event(logger, logging.INFO, "triangulation_solved",
+                  frames=n, slant=slant, reproj_err=reproj_err,
+                  baseline=round(max_dist, 2), confidence=round(confidence, 3))
+
         return {
             "world_coords": X_world,
             "slant_distance": round(slant, 2),
@@ -172,15 +189,20 @@ class MultiViewTriangulator:
         基于射线-地平面交点计算距离，返回与 solve() 兼容的结果格式。
         """
         u, v = self._undistort(*pixel)
+        # 逐帧变焦: 按 pose.zoom 缩放焦距
+        zoom = getattr(pose, 'zoom', 1.0) or 1.0
+        fx = self.camera_params.fx * zoom
+        fy = self.camera_params.fy * zoom
         R_gimbal = Rotation.from_euler(
             'ZXY',
             [pose.azimuth_angle, pose.pitch_angle, pose.roll_angle],
             degrees=True,
         ).as_matrix()
         R = R_gimbal @ self.camera_params.extrinsic_rotation
+        # 光轴 = +Z (pinhole: 前方点 Z>0, u=fx*X/Z+cx)
         world_vec = R @ np.array([
-            (u - self.camera_params.cx) / self.camera_params.fx,
-            (v - self.camera_params.cy) / self.camera_params.fy,
+            (u - self.camera_params.cx) / fx,
+            (v - self.camera_params.cy) / fy,
             1.0,
         ])
         if world_vec[2] >= -1e-6:
@@ -197,10 +219,12 @@ class MultiViewTriangulator:
             }
         t = self._agl(pose) / (-world_vec[2])
         tw = t * world_vec
+        # 绝对世界坐标 = 相机中心 + 相对向量 (与 solve() DLT 输出一致)
+        target_world = self._camera_center(pose) + tw
         sd = float(np.linalg.norm(tw))
         hd = float(np.linalg.norm(tw[:2]))
         return {
-            "world_coords": tw,
+            "world_coords": target_world,
             "slant_distance": round(sd, 2),
             "horizontal_distance": round(hd, 2),
             "height_diff": round(self._agl(pose), 2),
@@ -211,21 +235,53 @@ class MultiViewTriangulator:
             "is_single_frame": True,
         }
 
+    def _select_diverse_frames(self, frames: List[dict], max_frames: int) -> List[dict]:
+        """贪心最远点选择：最大化相机位置多样性。
+
+        从观测集中选择最多 max_frames 个相机位置间距最大的帧。
+        用于 DLT/LM 前的帧降采样，避免近邻帧的数值退化。
+        """
+        if len(frames) <= max_frames:
+            return frames
+        positions = np.array([self._camera_center(f["pose"]) for f in frames])
+        selected = [0]
+        for _ in range(max_frames - 1):
+            dists = np.array([
+                min(np.linalg.norm(positions[i] - positions[s]) for s in selected)
+                for i in range(len(frames))
+            ])
+            dists[selected] = -1.0
+            next_idx = int(np.argmax(dists))
+            if dists[next_idx] < 0.1:
+                break
+            selected.append(next_idx)
+        return [frames[i] for i in sorted(selected)]
+
     def refine(self, frames: List[dict], initial_X: Optional[np.ndarray] = None,
                max_iter: int = 20, outlier_thresh: float = 3.0) -> Optional[dict]:
-        """Levenberg-Marquardt 批量精化：最小化重投影误差。
+        """Levenberg-Marquardt 批量精化（升级版 P1.4）。
+
+        升级内容:
+        - 帧选择：>10 帧时贪心选择几何多样性最大的帧
+        - 加权观测：按 tracking_quality × pose_confidence 对残差加权
+        - 收敛增强：||delta|| + |Δcost/cost| 双重判据
+        - 异常帧剔除后 inlier 重解
 
         Args:
-            frames: 同 solve()
+            frames: 同 solve()，可选含 quality/confidence 字段
             initial_X: 初始 3D 坐标，None 则用 solve() 结果
             max_iter: 最大迭代次数
-            outlier_thresh: 异常帧剔除阈值（重投影误差的 sigma 倍数）
+            outlier_thresh: 异常帧剔除阈值
 
         Returns:
             同 solve()，但经过非线性优化 + 异常帧剔除
         """
         if len(frames) < 4:
             return self.solve(frames)
+
+        # P1.4: 帧选择 — >10 帧时贪心选几何多样性最大的
+        if len(frames) > 10:
+            frames = self._select_diverse_frames(frames, 10)
 
         # 初始估计
         if initial_X is None:
@@ -236,11 +292,20 @@ class MultiViewTriangulator:
         else:
             X = initial_X.copy().astype(np.float64)
 
+        # 计算每帧权重 (quality × confidence)
+        weights = []
+        for f in frames:
+            q = f.get("quality", 0.5)
+            c = f.get("confidence", 0.5)
+            weights.append(max(0.1, q * c))
+        weights = np.array(weights, dtype=np.float64)
+
         # 预计算所有投影矩阵和观测
         Ps = [self.build_projection_matrix(f["pose"]) for f in frames]
         obs = [self._undistort(*f["pixel"]) for f in frames]
 
         lam = 1e-2
+        prev_cost = float('inf')
         for _ in range(max_iter):
             J = np.zeros((2 * len(frames), 3), dtype=np.float64)
             r = np.zeros(2 * len(frames), dtype=np.float64)
@@ -254,25 +319,29 @@ class MultiViewTriangulator:
                 u_proj = proj[0] * inv_z
                 v_proj = proj[1] * inv_z
 
-                r[2*i]     = u_proj - obs[i][0]
-                r[2*i + 1] = v_proj - obs[i][1]
+                w = weights[i]
+                r[2*i]     = w * (u_proj - obs[i][0])
+                r[2*i + 1] = w * (v_proj - obs[i][1])
 
-                J[2*i, 0]     = (P[0, 0] - u_proj * P[2, 0]) * inv_z
-                J[2*i, 1]     = (P[0, 1] - u_proj * P[2, 1]) * inv_z
-                J[2*i, 2]     = (P[0, 2] - u_proj * P[2, 2]) * inv_z
-                J[2*i+1, 0]   = (P[1, 0] - v_proj * P[2, 0]) * inv_z
-                J[2*i+1, 1]   = (P[1, 1] - v_proj * P[2, 1]) * inv_z
-                J[2*i+1, 2]   = (P[1, 2] - v_proj * P[2, 2]) * inv_z
+                J[2*i, 0]     = w * (P[0, 0] - u_proj * P[2, 0]) * inv_z
+                J[2*i, 1]     = w * (P[0, 1] - u_proj * P[2, 1]) * inv_z
+                J[2*i, 2]     = w * (P[0, 2] - u_proj * P[2, 2]) * inv_z
+                J[2*i+1, 0]   = w * (P[1, 0] - v_proj * P[2, 0]) * inv_z
+                J[2*i+1, 1]   = w * (P[1, 1] - v_proj * P[2, 1]) * inv_z
+                J[2*i+1, 2]   = w * (P[1, 2] - v_proj * P[2, 2]) * inv_z
 
             H = J.T @ J + lam * np.eye(3)
             g = J.T @ r
             try:
                 delta = np.linalg.solve(H, g)
             except np.linalg.LinAlgError:
+                log_event(logger, logging.ERROR, "triangulation_linalg_fail",
+                          frames=len(frames))
                 break
 
             X_new = X - delta
-            if np.linalg.norm(delta) < 1e-6:
+            nd = float(np.linalg.norm(delta))
+            if nd < 1e-6:
                 X = X_new
                 break
 
@@ -284,12 +353,19 @@ class MultiViewTriangulator:
                 if abs(proj[2]) < 1e-10:
                     continue
                 inv_z = 1.0 / proj[2]
-                r_new[2*i]     = proj[0] * inv_z - obs[i][0]
-                r_new[2*i+1]   = proj[1] * inv_z - obs[i][1]
+                r_new[2*i]     = weights[i] * (proj[0] * inv_z - obs[i][0])
+                r_new[2*i+1]   = weights[i] * (proj[1] * inv_z - obs[i][1])
 
-            if np.sum(r_new**2) < np.sum(r**2):
+            cost_new = float(np.sum(r_new**2))
+            cost_old = float(np.sum(r**2))
+
+            if cost_new < cost_old:
                 X = X_new
                 lam *= 0.5
+                # P1.4: 收敛增强 — 相对 cost 变化判据
+                if prev_cost != float('inf') and abs(cost_new - cost_old) / max(cost_old, 1e-12) < 1e-8:
+                    break
+                prev_cost = cost_new
             else:
                 lam *= 2.0
 
@@ -318,6 +394,10 @@ class MultiViewTriangulator:
             if refined:
                 refined["inlier_ratio"] = round(inlier_ratio, 3)
                 refined["outliers_removed"] = len(frames) - len(inlier_frames)
+                log_event(logger, logging.INFO, "triangulation_refined",
+                          inliers=len(inlier_frames), total=len(frames),
+                          outliers_removed=refined["outliers_removed"],
+                          reproj_err=round(float(err_mean), 3))
                 return refined
 
         # 返回优化后的结果
@@ -336,7 +416,7 @@ class MultiViewTriangulator:
             "slant_distance": round(slant, 2),
             "horizontal_distance": round(horiz, 2),
             "height_diff": round(abs(X[2]), 2),
-            "reprojection_error": round(err_mean, 2),
+            "reprojection_error": round(float(err_mean), 2),
             "baseline": round(baseline, 2),
             "num_frames": len(frames),
             "confidence": round(confidence, 3),

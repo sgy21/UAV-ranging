@@ -2,6 +2,10 @@ import cv2
 import numpy as np
 from typing import Union, Optional, List
 
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
 
 class PointSelector:
     """图像/视频选点工具，基于OpenCV鼠标交互"""
@@ -115,9 +119,9 @@ class PointSelector:
         """切换选点模式"""
         self.is_selecting = not self.is_selecting
         if self.is_selecting:
-            print("进入选点模式 - 点击任意位置选择点")
+            logger.info("event=selection_mode_entered")
         else:
-            print("退出选点模式 - 继续播放视频")
+            logger.info("event=selection_mode_exited")
 
     def get_selected_point(self) -> Optional[tuple[int, int]]:
         """获取当前选中的点"""

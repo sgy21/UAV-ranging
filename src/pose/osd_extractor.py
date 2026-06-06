@@ -11,20 +11,58 @@ import re
 import logging
 import numpy as np
 import cv2
+from pathlib import Path
 from typing import Optional
-from src.utils.logger import log_event
+from PySide6.QtCore import QObject, Signal, Slot
 
-logger = logging.getLogger(__name__)
+from src.pose.pose_model import DronePose
+from src.utils.logger import get_logger, log_event
+
+logger = get_logger(__name__)
 
 # 确保 ONNX Runtime GPU 能找到 CUDA/cuDNN DLL
-_CUDNN_BIN = r'C:\Users\27695\Desktop\66\venv\Lib\site-packages\nvidia\cudnn\bin'
-_CUBLAS_BIN = r'C:\Users\27695\Desktop\66\venv\Lib\site-packages\nvidia\cublas\bin'
-for _d in [_CUDNN_BIN, _CUBLAS_BIN]:
-    if os.path.isdir(_d):
+# 三层覆盖: 1) pip 装的 nvidia-*-cu12 包; 2) 系统 CUDA Toolkit 12.x
+# 注意: 仅 os.add_dll_directory 在某些 Windows 进程模型下不生效 (onnxruntime 内部用
+# 标准 LoadLibrary, 只看 PATH/cwd), 所以同时也把这些 bin 加到 PATH 前面。
+# 另: cuDNN 9 graph runtime 与已初始化的 CUDA 上下文 (如 PyTorch 留下的) 冲突,
+# 报 cudaErrorStreamCaptureUnsupported。必须 ORT_DISABLE_CUDA_GRAPH=1 关掉 graph capture。
+os.environ.setdefault("ORT_DISABLE_CUDA_GRAPH", "1")
+os.environ.setdefault("ONNXRUNTIME_DISABLE_AOT", "0")
+_NVIDIA_PIP = Path(r'C:\Users\27695\Desktop\66\venv\Lib\site-packages\nvidia')
+_CUDA_SYS = Path(r'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA')
+_extra_paths: list[str] = []
+for _d in [
+    _NVIDIA_PIP / "cudnn" / "bin",
+    _NVIDIA_PIP / "cublas" / "bin",
+    _NVIDIA_PIP / "cuda_runtime" / "bin",
+    _NVIDIA_PIP / "cuda_nvrtc" / "bin",
+    _NVIDIA_PIP / "cufft" / "bin",
+    _NVIDIA_PIP / "curand" / "bin",
+    _NVIDIA_PIP / "cusolver" / "bin",
+    _NVIDIA_PIP / "cusparse" / "bin",
+    _NVIDIA_PIP / "nvjitlink" / "bin",
+]:
+    if _d.is_dir():
+        _extra_paths.append(str(_d))
         try:
-            os.add_dll_directory(_d)
-        except (OSError, AttributeError) as e:
-            logger.debug("add_dll_directory skipped for %s: %s", _d, e)
+            os.add_dll_directory(str(_d))
+        except (OSError, AttributeError):
+            pass
+
+if _CUDA_SYS.is_dir():
+    for _v in sorted([p for p in _CUDA_SYS.iterdir() if p.is_dir()], reverse=True):
+        _bindir = _v / "bin"
+        if _bindir.is_dir():
+            _extra_paths.append(str(_bindir))
+            try:
+                os.add_dll_directory(str(_bindir))
+            except (OSError, AttributeError):
+                pass
+
+if _extra_paths:
+    # 前置插入 PATH (DLL 搜索优先级最高)
+    new_path = ";".join(_extra_paths) + ";" + os.environ.get("PATH", "")
+    os.environ["PATH"] = new_path
 
 
 class OSDExtractor:
@@ -379,61 +417,62 @@ class OSDExtractor:
 
 
 # ════════════════════════════════════════════════════════════════════
-# P0.1 预处理器: 把"现场算"转为"查表" — 速度换精度
+# P0.2 预处理器 + 查表器: .npz 二进制格式, O(log N) 随机访问
+#
+# 设计原则:
+#   1. 视频加载 → 全字段预提取 (角度+变焦+ENH) → 写入 .osd.npz
+#   2. 所有后续操作 (暂停/选点/跟踪) 只读缓存, 不触发任何 OCR
+#   3. float32 数组 + NaN 标记缺失 + searchsorted 插值
 # ════════════════════════════════════════════════════════════════════
 
 import json
 import time
-from dataclasses import dataclass, asdict
+import io
 from pathlib import Path
 
 
-@dataclass
-class CachedFrameOSD:
-    """单帧 OSD 缓存条目。"""
-    frame_idx: int
-    azimuth_angle: float | None
-    pitch_angle: float | None
-    roll_angle: float | None
-    zoom: float | None
-    longitude: float | None
-    latitude: float | None
-    height: float | None
-    confidence: float  # 该帧的多帧中值置信度 (0~1)
+# ── 预处理器 ──────────────────────────────────────────────────────
 
+class OSDPreprocessor(QObject):
+    """全视频高质量预提取 → .osd.npz 二进制缓存。
 
-class OSDPreprocessor:
-    """扫描整段视频, 用多帧中值提取 ENH, 写入 sidecar JSON。
+    每 stride 帧采一个采样点:
+      - 底栏 (角度+变焦): 中心帧单次 OCR (值稳定, 多帧收益小)
+      - 左上角 ENH: window 帧多帧中值 (值波动大, 需要多帧稳定)
+      - 全部字段写入 float32 数组 (NaN = 缺失)
 
-    策略:
-      - 每 stride 帧采一个采样点
-      - 每个采样点取 window 个连续帧, 多帧中值 (提取锚定) 后写入
-      - 可取消
-      - 失败时该字段为 None, 后续由 OSDLookup 线性插值
+    精度优先默认值 (28 分钟 30fps 视频):
+      stride=30 (1 采样/秒, ~1700 点), window=5 (5 帧中值)
+      预计 6 OCR/采样 × 1.5s × 1700 ≈ 4.2 小时
 
-    默认参数 (速度/精度平衡):
-      - stride=30 (~1.5s @ 20fps)
-      - window=5 (5 帧中值)
-      - 预计 28 分钟视频: ~1134 采样点 × 5 OCR × 1.5s = ~140 分钟
+    QObject 子类: 支持在 QThread 中运行 (moveToThread)
     """
 
-    CACHE_VERSION = 1
+    # 完成后由 worker 自己 emit, 主线程会触发后续加载流程
+    # (不依赖 QThread.finished, 因为 moveToThread + 普通方法 run 模式下
+    #  QThread.finished 不可靠 — worker 是 moveToThread 进去的, 不是 QThread 子类)
+    finished = Signal(str, object)  # cache_path, worker
+
+    CACHE_VERSION = 4  # 4: +RTS 平滑协方差输出
     DEFAULT_STRIDE = 30
     DEFAULT_WINDOW = 5
 
     def __init__(self, video_path: str,
                  stride: int = DEFAULT_STRIDE,
-                 window: int = DEFAULT_WINDOW):
+                 window: int = DEFAULT_WINDOW,
+                 progress_cb: "callable | None" = None,
+                 parent=None):
+        super().__init__(parent)
         self._path = video_path
         self._stride = stride
         self._window = window
         self._running = False
         self._cancelled = False
+        self._progress_cb = progress_cb
 
     @staticmethod
     def cache_path_for(video_path: str) -> str:
-        """sidecar JSON 路径: video.mp4 → video.mp4.osd.json"""
-        return str(Path(video_path).with_suffix(Path(video_path).suffix + ".osd.json"))
+        return str(Path(video_path).with_suffix(Path(video_path).suffix + ".osd.npz"))
 
     @staticmethod
     def has_cache(video_path: str) -> bool:
@@ -446,10 +485,23 @@ class OSDPreprocessor:
     def is_running(self) -> bool:
         return self._running
 
-    def run(self) -> str:
-        """扫描整段视频, 返回写入的 cache 路径。"""
+    @Slot()
+    def run(self) -> str:  # Qt slot (QObject 子类, 跨线程调用)
+        """扫描整段视频, 全字段提取, 写入 .osd.npz。"""
         self._running = True
         self._cancelled = False
+        def _report(cur: int, tot: int, phase: str = "scanning"):
+            if self._progress_cb:
+                try:
+                    self._progress_cb(cur, tot, phase)
+                except TypeError:
+                    # 兼容旧 (cur, tot) 签名
+                    try:
+                        self._progress_cb(cur, tot)
+                    except Exception:
+                        pass
+        # 立即回调 → UI 立刻看到 "启动中"
+        _report(0, 1, "warming_up")
         cap = cv2.VideoCapture(self._path)
         if not cap.isOpened():
             logger.error("video open failed: %s", self._path)
@@ -457,60 +509,121 @@ class OSDPreprocessor:
             raise RuntimeError(f"无法打开视频: {self._path}")
 
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 20
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         ext = OSDExtractor(frame_width=w, frame_height=h)
         ext._get_ocr()  # 预热模型
-
         cache_path = self.cache_path_for(self._path)
-        entries: list[dict] = []
         sample_count = total // self._stride + 1
+        # 用 sample_count 更新 UI 总数（之前是 1 占位）
+        _report(0, sample_count, "scanning")
         t0 = time.time()
         processed = 0
+
+        # 预分配 float32 数组 (NaN = 缺失)
+        frame_indices = np.zeros(sample_count, dtype=np.int32)
+        azimuth = np.full(sample_count, np.nan, dtype=np.float32)
+        pitch = np.full(sample_count, np.nan, dtype=np.float32)
+        roll = np.full(sample_count, np.nan, dtype=np.float32)
+        zoom = np.full(sample_count, np.nan, dtype=np.float32)
+        longitude = np.full(sample_count, np.nan, dtype=np.float32)
+        latitude = np.full(sample_count, np.nan, dtype=np.float32)
+        height = np.full(sample_count, np.nan, dtype=np.float32)
+        confidence = np.zeros(sample_count, dtype=np.float32)
 
         try:
             for sample_idx in range(sample_count):
                 if self._cancelled:
-                    logger.info("osd preprocessing cancelled at sample %d/%d",
+                    logger.info("osd preprocessing cancelled at %d/%d",
                                 sample_idx, sample_count)
                     break
 
-                center_frame_idx = sample_idx * self._stride
-                # 收集 window 个连续帧 (尽量在 center 周围)
-                start = max(0, center_frame_idx - self._window // 2)
-                frames: list[np.ndarray] = []
+                center = sample_idx * self._stride
+                frame_indices[sample_idx] = center
+
+                # 收集 window 帧 (用于 ENH 多帧中值)
+                start = max(0, center - self._window // 2)
+                window_frames: list[np.ndarray] = []
                 for f_idx in range(start, start + self._window):
                     if f_idx >= total:
                         break
                     cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
                     ret, frame = cap.read()
                     if ret:
-                        frames.append(frame)
+                        window_frames.append(frame)
 
-                if not frames:
+                if not window_frames:
                     continue
 
-                # 多帧提取: 底栏 (角度+变焦) 用单帧已足够稳定;
-                # 左上角 ENH 用多帧中值
-                ref = ext.extract(frames[0])
-                enh = ext.extract_top_left_multiframe(frames, min_valid=2)
+                # 底栏 (角度+变焦): 中心帧单次 OCR
+                cap.set(cv2.CAP_PROP_POS_FRAMES, center)
+                ret, center_frame = cap.read()
+                if ret and center_frame is not None:
+                    bar = ext.extract(center_frame)
+                    pd = bar.get("姿态", {})
+                    pm = bar.get("参数", {})
+                    if pd.get("azimuth_angle") is not None:
+                        azimuth[sample_idx] = pd["azimuth_angle"]
+                    if pd.get("pitch_angle") is not None:
+                        pitch[sample_idx] = pd["pitch_angle"]
+                    if pd.get("roll_angle") is not None:
+                        roll[sample_idx] = pd["roll_angle"]
+                    zv = pm.get("变焦倍数")
+                    if zv is not None and zv > 0:
+                        zoom[sample_idx] = zv
 
-                entry = {
-                    "frame_idx": center_frame_idx,
-                    "azimuth_angle": ref["姿态"]["azimuth_angle"],
-                    "pitch_angle": ref["姿态"]["pitch_angle"],
-                    "roll_angle": ref["姿态"]["roll_angle"],
-                    "zoom": ref["参数"]["变焦倍数"],
-                    "longitude": enh["longitude"],
-                    "latitude": enh["latitude"],
-                    "height": enh["height"],
-                    "confidence": round(enh["_confidence"], 3),
-                }
-                entries.append(entry)
+                # 左上角 ENH: window 帧多帧中值
+                enh = ext.extract_top_left_multiframe(window_frames, min_valid=2)
+                if enh.get("longitude") is not None:
+                    longitude[sample_idx] = enh["longitude"]
+                if enh.get("latitude") is not None:
+                    latitude[sample_idx] = enh["latitude"]
+                if enh.get("height") is not None:
+                    height[sample_idx] = enh["height"]
+                confidence[sample_idx] = enh.get("_confidence", 0.0)
+
                 processed += 1
+                if self._progress_cb:
+                    # 子进度: 报 0..2*sample_count, 底栏OCR+ENH多帧分两步, 让 UI 数字连续动
+                    sub = processed * 2 - 1
+                    try:
+                        self._progress_cb(sub, sample_count * 2, "scanning")
+                    except TypeError:
+                        try:
+                            self._progress_cb(sub, sample_count * 2)
+                        except Exception:
+                            pass
 
-            meta = {
+            elapsed = round(time.time() - t0, 1)
+
+            # 裁剪到实际处理量
+            if processed < sample_count:
+                frame_indices = frame_indices[:processed]
+                azimuth, pitch, roll, zoom = (
+                    azimuth[:processed], pitch[:processed],
+                    roll[:processed], zoom[:processed])
+                longitude, latitude, height, confidence = (
+                    longitude[:processed], latitude[:processed],
+                    height[:processed], confidence[:processed])
+
+            # P2: RTS Kalman 时域平滑 — 利用完整序列消除 OCR 随机噪声
+            if processed >= 3:
+                from src.pose.pose_smoother import smooth_pose_arrays_with_cov
+                smooth_dt = self._stride / max(fps, 1.0)
+                (azimuth, pitch, roll, zoom, longitude, latitude, height,
+                 azimuth_cov, pitch_cov, roll_cov, zoom_cov,
+                 longitude_cov, latitude_cov, height_cov,
+                 ) = smooth_pose_arrays_with_cov(
+                    azimuth, pitch, roll, zoom,
+                    longitude, latitude, height,
+                    dt=smooth_dt)
+            else:
+                azimuth_cov = pitch_cov = roll_cov = zoom_cov = \
+                    longitude_cov = latitude_cov = height_cov = \
+                    np.full(processed, np.nan, dtype=np.float32)
+
+            meta_json = json.dumps({
                 "version": self.CACHE_VERSION,
                 "video": Path(self._path).name,
                 "video_path": self._path,
@@ -518,111 +631,264 @@ class OSDPreprocessor:
                 "total_frames": total,
                 "video_width": w,
                 "video_height": h,
-                "extraction_method": "multi_frame_median",
-                "window_size": self._window,
                 "stride": self._stride,
+                "window": self._window,
                 "extracted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "elapsed_seconds": round(time.time() - t0, 2),
+                "elapsed_seconds": elapsed,
                 "samples_extracted": processed,
-                "samples_requested": sample_count,
                 "cancelled": self._cancelled,
-                "frames": entries,
+                "smoothed": True,
+            }, ensure_ascii=False)
+
+            # atomic write: 用 zipfile 直接写, 避免 np.savez_compressed 自动加 .npz 后缀
+            # 写到临时路径, rename 到最终路径 (Windows 上 os.replace 覆盖目标)
+            tmp_path = cache_path + ".incomplete"
+            arrays = {
+                "frame_indices": frame_indices,
+                "azimuth": azimuth, "pitch": pitch, "roll": roll, "zoom": zoom,
+                "longitude": longitude, "latitude": latitude, "height": height,
+                "azimuth_cov": azimuth_cov, "pitch_cov": pitch_cov,
+                "roll_cov": roll_cov, "zoom_cov": zoom_cov,
+                "longitude_cov": longitude_cov, "latitude_cov": latitude_cov,
+                "height_cov": height_cov,
+                "confidence": confidence,
+                "meta": meta_json,
             }
-            with open(cache_path, "w", encoding="utf-8") as f:
-                json.dump(meta, f, ensure_ascii=False, indent=2)
+            # np.load() 读 npz 时, key 对应 zip 内的 "<key>.npy" 文件
+            # (不是 "<key>.npy.npy" — np.savez_compressed 内部就是这个约定)
+            # meta 是字符串, 存为 0-d 字节数组 (用 np.array(meta, dtype='S') 存为 .npy)
+            import zipfile
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for name, arr in arrays.items():
+                    if isinstance(arr, str):
+                        # meta 字符串: 存为 numpy unicode 数组 (dtype <U...)
+                        # 这种 allow_pickle=False 能读, 不需要 pickle
+                        buf = io.BytesIO()
+                        np.save(buf, np.array(arr))
+                        zf.writestr(f"{name}.npy", buf.getvalue())
+                    else:
+                        # numpy array 存为 .npy 格式
+                        with io.BytesIO() as buf:
+                            np.save(buf, arr)
+                            zf.writestr(f"{name}.npy", buf.getvalue())
+            # atomic rename
+            if Path(tmp_path).exists():
+                os.replace(tmp_path, cache_path)
 
             log_event(logger, logging.INFO, "osd_cache_written",
                       path=cache_path, samples=processed,
-                      cancelled=self._cancelled,
-                      elapsed_s=round(time.time() - t0, 2))
+                      cancelled=self._cancelled, elapsed_s=elapsed)
             return cache_path
         finally:
-            cap.release()
+            try:
+                cap.release()
+            except (NameError, UnboundLocalError):
+                pass  # cap 还没初始化好
             self._running = False
+            # 清理可能残留的临时文件 (写失败时)
+            try:
+                cache_path_tmp = OSDPreprocessor.cache_path_for(self._path)
+                for suffix in (".incomplete", ".incomplete.npz", ".tmp", ".tmp.npz"):
+                    p = Path(cache_path_tmp + suffix)
+                    if p.exists():
+                        p.unlink()
+            except Exception:
+                pass
+            # 显式 emit finished, 让主线程进入加载流程
+            # (不依赖 QThread.finished, 见类注释)
+            try:
+                self.finished.emit(cache_path, self)
+            except (NameError, AttributeError):
+                # cache_path 还没定义 (视频打开失败) — emit 空路径
+                self.finished.emit("", self)
 
+
+# ── 查表器 ────────────────────────────────────────────────────────
 
 class OSDLookup:
-    """查表 — 按 frame_idx 查 OSD 缓存, 缺失字段线性插值。
+    """查表 — 从 .osd.npz 加载, searchsorted + 线性插值。
 
-    加载:  OSDLookup(path_to_cache_json)
-    使用:  pose = lookup.get_pose_at(frame_idx)  # < 1ms
+    加载:  OSDLookup(path_to_npz)
+    使用:  pose = lookup.get_pose_at(frame_idx)  # < 0.1ms (numpy C 层)
     """
 
     def __init__(self, cache_path: str):
-        with open(cache_path, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-        self._meta = meta
-        self._frames: list[dict] = meta["frames"]
+        data = np.load(cache_path, allow_pickle=False)
+        self._frame_indices = data["frame_indices"]  # int32[N]
+        self._n = len(self._frame_indices)
+        self._azimuth = data["azimuth"]               # float32[N]
+        self._pitch = data["pitch"]
+        self._roll = data["roll"]
+        self._zoom = data["zoom"]
+        self._longitude = data["longitude"]
+        self._latitude = data["latitude"]
+        self._height = data["height"]
+        self._confidence = data["confidence"]          # float32[N]
+        # RTS 平滑协方差 (v4 cache), 旧版 cache 降级为 NaN
+        for cov_key in ["azimuth_cov", "pitch_cov", "roll_cov",
+                        "zoom_cov", "longitude_cov", "latitude_cov", "height_cov"]:
+            setattr(self, "_" + cov_key,
+                    data[cov_key] if cov_key in data
+                    else np.full(self._n, np.nan, dtype=np.float32))
+        self._meta: dict = json.loads(str(data["meta"]))
+        data.close()
 
     @property
     def meta(self) -> dict:
         return self._meta
 
     def has_data(self) -> bool:
-        return bool(self._frames)
+        return self._n > 0
 
-    def get_pose_at(self, frame_idx: int) -> dict | None:
-        """查 frame_idx 附近的姿态, 缺失字段线性插值。
+    def get_gps_at(self, frame_idx: int) -> dict:
+        """获取逐帧 GPS 信息（用于误差评估）。
 
         Returns:
-            {
-                "azimuth_angle", "pitch_angle", "roll_angle", "zoom",
-                "longitude", "latitude", "height", "confidence"
-            }
-            任一字段为 None 表示该字段无任何有效数据。
+            {'longitude': float|None, 'latitude': float|None, 'height': float|None}
         """
-        if not self._frames:
-            return None
-        frames = self._frames
+        pose = self.get_pose_at(frame_idx)
+        if pose is None:
+            return {"longitude": None, "latitude": None, "height": None}
+        return {
+            "longitude": pose.get("longitude"),
+            "latitude": pose.get("latitude"),
+            "height": pose.get("height"),
+        }
 
-        # 找最近的两个采样点
-        if frame_idx <= frames[0]["frame_idx"]:
-            return self._copy_entry(frames[0])
-        if frame_idx >= frames[-1]["frame_idx"]:
-            return self._copy_entry(frames[-1])
+    def get_pose_cov_at(self, frame_idx: int) -> dict:
+        """获取逐帧姿态协方差（RTS 平滑后验方差）。
 
-        # 二分查找
-        lo, hi = 0, len(frames) - 1
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            if frames[mid]["frame_idx"] <= frame_idx:
-                lo = mid
+        Returns:
+            dict with keys azimuth_cov, pitch_cov, roll_cov, zoom_cov,
+            longitude_cov, latitude_cov, height_cov.
+            值为 float32 或 NaN（旧版 cache / 缺失）。
+        """
+        keys = ["azimuth_cov", "pitch_cov", "roll_cov",
+                "zoom_cov", "longitude_cov", "latitude_cov", "height_cov"]
+        if self._n == 0:
+            return {k: float('nan') for k in keys}
+
+        idxs = self._frame_indices
+        if frame_idx <= idxs[0]:
+            return self._cov_entry_at(0, keys)
+        if frame_idx >= idxs[-1]:
+            return self._cov_entry_at(self._n - 1, keys)
+
+        hi = int(np.searchsorted(idxs, frame_idx))
+        lo = hi - 1
+        f_lo, f_hi = idxs[lo], idxs[hi]
+        if f_hi == f_lo:
+            return self._cov_entry_at(lo, keys)
+
+        t = (frame_idx - f_lo) / (f_hi - f_lo)
+        result = {}
+        for key in keys:
+            arr = getattr(self, "_" + key)
+            v_lo, v_hi = arr[lo], arr[hi]
+            lo_ok = not np.isnan(v_lo)
+            hi_ok = not np.isnan(v_hi)
+            if lo_ok and hi_ok:
+                result[key] = float(v_lo + (v_hi - v_lo) * t)
+            elif lo_ok:
+                result[key] = float(v_lo)
+            elif hi_ok:
+                result[key] = float(v_hi)
             else:
-                hi = mid
+                result[key] = float('nan')
+        return result
 
-        f_lo = frames[lo]
-        f_hi = frames[hi]
-        if f_hi["frame_idx"] == f_lo["frame_idx"]:
-            return self._copy_entry(f_lo)
-
-        # 插值权重
-        t = (frame_idx - f_lo["frame_idx"]) / (f_hi["frame_idx"] - f_lo["frame_idx"])
-        out: dict = {"frame_idx": frame_idx, "confidence": 0.0}
-        confs = []
-        for key in ("azimuth_angle", "pitch_angle", "roll_angle", "zoom",
-                    "longitude", "latitude", "height"):
-            v_lo = f_lo.get(key)
-            v_hi = f_hi.get(key)
-            if v_lo is None and v_hi is None:
-                out[key] = None
-            elif v_lo is None:
-                out[key] = v_hi
-                confs.append(f_hi.get("confidence", 0))
-            elif v_hi is None:
-                out[key] = v_lo
-                confs.append(f_lo.get("confidence", 0))
-            else:
-                out[key] = v_lo + (v_hi - v_lo) * t
-                # 权重按置信度
-                c_lo = f_lo.get("confidence", 0)
-                c_hi = f_hi.get("confidence", 0)
-                if c_lo + c_hi > 0:
-                    confs.append((c_lo * (1 - t) + c_hi * t))
-        out["confidence"] = round(sum(confs) / len(confs), 3) if confs else 0.0
-        return out
+    def _cov_entry_at(self, idx: int, keys: list) -> dict:
+        return {k: float(getattr(self, "_" + k)[idx]) for k in keys}
 
     @staticmethod
-    def _copy_entry(entry: dict) -> dict:
-        return {k: entry.get(k) for k in
-                ("azimuth_angle", "pitch_angle", "roll_angle", "zoom",
-                 "longitude", "latitude", "height", "confidence")}
+    def _angle_lerp(a: float, b: float, t: float) -> float:
+        """带 ±180° 环绕的角度线性插值"""
+        diff = b - a
+        if diff > 180:
+            diff -= 360
+        elif diff < -180:
+            diff += 360
+        result = a + diff * t
+        if result > 180:
+            result -= 360
+        elif result < -180:
+            result += 360
+        return result
+
+    def get_pose_at(self, frame_idx: int) -> dict | None:
+        """查 frame_idx 的姿态, 缺失字段线性插值。角度字段用环绕感知插值。"""
+        if self._n == 0:
+            return None
+
+        idxs = self._frame_indices
+
+        # 边界
+        if frame_idx <= idxs[0]:
+            return self._entry_at(0)
+        if frame_idx >= idxs[-1]:
+            return self._entry_at(self._n - 1)
+
+        # searchsorted: 第一个 > frame_idx 的位置
+        hi = int(np.searchsorted(idxs, frame_idx))
+        lo = hi - 1
+
+        f_lo, f_hi = idxs[lo], idxs[hi]
+        if f_hi == f_lo:
+            return self._entry_at(lo)
+
+        t = (frame_idx - f_lo) / (f_hi - f_lo)
+        result: dict = {"frame_idx": frame_idx}
+        confs: list[float] = []
+
+        pairs = [
+            ("azimuth_angle", self._azimuth, True),
+            ("pitch_angle", self._pitch, True),
+            ("roll_angle", self._roll, True),
+            ("zoom", self._zoom, False),
+            ("longitude", self._longitude, False),
+            ("latitude", self._latitude, False),
+            ("height", self._height, False),
+        ]
+        for key, arr, is_angle in pairs:
+            v_lo, v_hi = arr[lo], arr[hi]
+            lo_ok = not np.isnan(v_lo)
+            hi_ok = not np.isnan(v_hi)
+
+            if not lo_ok and not hi_ok:
+                result[key] = None
+            elif not lo_ok:
+                result[key] = float(v_hi)
+                confs.append(float(self._confidence[hi]))
+            elif not hi_ok:
+                result[key] = float(v_lo)
+                confs.append(float(self._confidence[lo]))
+            else:
+                if is_angle:
+                    result[key] = self._angle_lerp(float(v_lo), float(v_hi), t)
+                else:
+                    result[key] = float(v_lo + (v_hi - v_lo) * t)
+                c_lo, c_hi = float(self._confidence[lo]), float(self._confidence[hi])
+                if c_lo + c_hi > 0:
+                    confs.append(c_lo * (1 - t) + c_hi * t)
+
+        result["confidence"] = round(sum(confs) / len(confs), 3) if confs else 0.0
+        return result
+
+    def _entry_at(self, i: int) -> dict:
+        """按数组索引读取单条记录, NaN → None。"""
+        def v(arr):
+            val = arr[i]
+            return None if np.isnan(val) else float(val)
+
+        return {
+            "frame_idx": int(self._frame_indices[i]),
+            "azimuth_angle": v(self._azimuth),
+            "pitch_angle": v(self._pitch),
+            "roll_angle": v(self._roll),
+            "zoom": v(self._zoom),
+            "longitude": v(self._longitude),
+            "latitude": v(self._latitude),
+            "height": v(self._height),
+            "confidence": float(self._confidence[i])
+            if not np.isnan(self._confidence[i]) else 0.0,
+        }

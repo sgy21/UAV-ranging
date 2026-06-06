@@ -1,4 +1,5 @@
 """后台线程 — 视频帧跟踪计算（LK 光流 + 测距 + Kalman + 三角化）"""
+import logging
 import cv2
 import numpy as np
 from collections import deque
@@ -7,6 +8,9 @@ from PySide6.QtCore import QObject, Signal, Slot
 from src.tracking.point_tracker import PointTracker
 from src.ranging import DistanceCalculator
 from src.ranging.triangulator import MultiViewTriangulator
+from src.utils.logger import get_logger, log_event, bind_context
+
+logger = get_logger(__name__)
 
 
 class TrackingWorker(QObject):
@@ -33,7 +37,7 @@ class TrackingWorker(QObject):
     @Slot(np.ndarray, int, object, float, bool)
     def process_frame(self, frame: np.ndarray, frame_idx: int, pose,
                       ground_elevation: float, is_playing: bool):
-        """处理一帧 — LK 跟踪 + 测距 + Kalman + 三角化"""
+        """处理一帧 — EKF 预测 + LK 跟踪(EKF 交叉验证) + EKF 更新 + 三角化"""
         if not self._tracking_active or not self._trackers:
             return
 
@@ -53,20 +57,36 @@ class TrackingWorker(QObject):
             else:
                 alive_count += 1
 
-            state = tracker.track(frame, frame_idx, gray)
+            # 1. EKF 预测一步
+            tracker.predict_ekf(dt)
 
-            # 测距
-            if pose and not tracker.is_lost and state.quality >= 0:
-                result = self._calculator.calculate_distance(pose,
-                    (round(state.pixel[0]), round(state.pixel[1])))
-                if result.get("valid"):
-                    tracker.apply_measurement(
-                        result["slant_distance"], result["horizontal_distance"],
-                        result["height_diff"], dt, True)
+            # 2. EKF 像素预测 → LK 交叉验证 (P1.1)
+            ekf_uv = None
+            if pose is not None and tracker.has_ekf:
+                ekf_uv = tracker.project_ekf(pose)
+
+            state = tracker.track(frame, frame_idx, gray, ekf_prediction=ekf_uv)
+
+            # 3. EKF 像素观测更新 (或纯预测)
+            uncertainty_val = 0.0
+            if pose is not None and not tracker.is_lost and state.quality >= 0:
+                if tracker.has_ekf:
+                    pixel_noise = max(0.1, (1.0 - state.quality) * 5.0)
+                    tracker.update_ekf(state.pixel, pose, pixel_noise=pixel_noise)
+                    uncertainty_val = tracker.get_ekf_uncertainty()
                 else:
-                    tracker.kalman_predict(dt)
+                    # Kalman 回退: 地平面测距 (一次计算, 距离+不确定度共用)
+                    result = self._calculator.calculate_distance(pose,
+                        (round(state.pixel[0]), round(state.pixel[1])))
+                    if result.get("valid"):
+                        tracker.apply_measurement(
+                            result["slant_distance"], result["horizontal_distance"],
+                            result["height_diff"], dt, True)
+                        uncertainty_val = result.get("uncertainty", 0.0)
+                    else:
+                        tracker.kalman_predict(dt)
             elif tracker.is_lost:
-                tracker.kalman_predict(dt)
+                tracker.predict_only_ekf(dt)
 
             # 跟踪标记数据
             trail = [(s.pixel[0], s.pixel[1]) for s in tracker.history[-20:]]
@@ -76,6 +96,7 @@ class TrackingWorker(QObject):
                 "quality": state.quality,
                 "color_idx": t_idx,
                 "trail": trail,
+                "uncertainty": round(uncertainty_val, 2),
             })
 
             # 折线图数据
@@ -137,13 +158,26 @@ class TrackingWorker(QObject):
         self._fps = fps
 
     def add_tracker(self, init_frame: np.ndarray, pixel: tuple, init_distance: float,
-                    frame_idx: int, pose):
-        """添加新跟踪点（从主线程调用，需在线程安全上下文）"""
+                    frame_idx: int, pose,
+                    initial_world_xyz: np.ndarray | None = None):
+        """添加新跟踪点（从主线程调用，需在线程安全上下文）。
+
+        initial_world_xyz: EKF 初始 3D 世界坐标 [X,Y,Z]，提供则启用 EKF 模式。
+        """
         if len(self._trackers) >= 5:
+            logger.warning("event=tracker_add_rejected reason=max_5")
             return
-        tracker = PointTracker(init_frame, pixel, init_distance, frame_idx)
+        cam_params = self._calculator.camera_params if initial_world_xyz is not None else None
+        tracker = PointTracker(init_frame, pixel, init_distance, frame_idx,
+                               camera_params=cam_params,
+                               initial_world_xyz=initial_world_xyz,
+                               ground_elevation=self._ground_elevation)
         self._trackers.append(tracker)
         self._tracking_active = True
+        log_event(logger, logging.INFO, "tracker_added",
+                  point_id=len(self._trackers) - 1,
+                  init_distance=init_distance, frame_idx=frame_idx,
+                  ekf_mode=initial_world_xyz is not None)
 
         if self._triangulator is None:
             self._triangulator = MultiViewTriangulator(
@@ -156,18 +190,32 @@ class TrackingWorker(QObject):
         }], maxlen=30)
 
     def start_tracking(self, init_frame: np.ndarray, points: list[tuple],
-                       distances: list[float], frame_idx: int, pose):
-        """批量开始跟踪"""
+                       distances: list[float], frame_idx: int, pose,
+                       world_coords_list: list | None = None):
+        """批量开始跟踪。
+
+        world_coords_list: 每个点的初始 3D 世界坐标 [X,Y,Z] 列表，提供则启用 EKF 模式。
+        """
         self._trackers.clear()
         self._tracking_frames.clear()
+        cam_params = self._calculator.camera_params if world_coords_list else None
         for t_idx, (pt, dist) in enumerate(zip(points, distances)):
-            tracker = PointTracker(init_frame, pt, dist, frame_idx)
+            wc = world_coords_list[t_idx] if world_coords_list else None
+            tracker = PointTracker(init_frame, pt, dist, frame_idx,
+                                   camera_params=cam_params,
+                                   initial_world_xyz=wc,
+                                   ground_elevation=self._ground_elevation)
             self._trackers.append(tracker)
             self._tracking_frames[t_idx] = deque([{
                 "pixel": pt, "pose": pose,
                 "frame_idx": frame_idx,
             }], maxlen=30)
         self._tracking_active = True
+        bind_context(worker="tracking", n_points=len(points))
+        log_event(logger, logging.INFO, "tracking_start",
+                  n_points=len(points), frame_idx=frame_idx,
+                  distances=[round(d, 2) for d in distances],
+                  ekf_mode=world_coords_list is not None)
 
         if self._triangulator is None:
             self._triangulator = MultiViewTriangulator(
@@ -176,6 +224,8 @@ class TrackingWorker(QObject):
     def stop_tracking(self):
         """停止跟踪，批量精化"""
         self._tracking_active = False
+        log_event(logger, logging.INFO, "tracking_stop",
+                  n_points=len(self._trackers), alive=self.alive_count())
         if self._triangulator:
             for t_idx, frames in list(self._tracking_frames.items()):
                 if len(frames) < 4:

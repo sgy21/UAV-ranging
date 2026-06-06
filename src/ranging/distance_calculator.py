@@ -24,10 +24,14 @@
 from src.pose.pose_model import ImagePose, DronePose
 from src.ranging.camera_model import CameraParams
 from src.distance.kalman_filter import KalmanFilter
+from src.utils.logger import get_logger, log_event
 from typing import List
+import logging
 import numpy as np
 import cv2
 from scipy.spatial.transform import Rotation
+
+logger = get_logger(__name__)
 
 
 class DistanceCalculator:
@@ -66,18 +70,27 @@ class DistanceCalculator:
         ).as_matrix()
         return R_gimbal @ self.camera_params.extrinsic_rotation
 
-    def _world_ray(self, pose: ImagePose, u: float, v: float) -> tuple[np.ndarray, float, bool]:
-        """世界坐标系射线-地平面求交。返回 (world_vec, t, valid)。valid=False 表示无地面交点。"""
+    def _world_ray(self, pose: ImagePose, u: float, v: float,
+                   x_offset: float = 0.0, y_offset: float = 0.0) -> tuple[np.ndarray, float, bool]:
+        """世界坐标系射线-地平面求交。返回 (world_vec, t, valid)。valid=False 表示无地面交点。
+
+        x_offset/y_offset: 像素脱靶量，修正相机中心位置（与 triangulator._camera_center 一致）。
+        """
         # A4: AGL=0 显式无效, 避免 t=0 静默假阳
-        if self._agl(pose) <= 0:
+        agl = self._agl(pose)
+        if agl <= 0:
             return np.zeros(3), -1.0, False
         x_cam = (u - self.camera_params.cx) / self.camera_params.fx
         y_cam = (v - self.camera_params.cy) / self.camera_params.fy
         R = self._build_world_rotation(pose)
+        # 光轴 = +Z (pinhole: 前方点 Z>0, u=fx*X/Z+cx)
         world_vec = R @ np.array([x_cam, y_cam, 1.0])
         if world_vec[2] >= -1e-6:
             return world_vec, -1.0, False
-        t = self._agl(pose) / (-world_vec[2])
+        # 脱靶量使相机光心在世界系下平移 (与 triangulator._camera_center 一致)
+        offset_m = R @ np.array([x_offset / self.camera_params.fx,
+                                  y_offset / self.camera_params.fy, 0.0])
+        t = -(offset_m[2] + agl) / world_vec[2]
         return world_vec, t, True
 
     def _estimate_uncertainty(self, pose: ImagePose, u: float, v: float) -> dict:
@@ -127,7 +140,8 @@ class DistanceCalculator:
             "sigma_total": round(sigma_total, 3),
         }
 
-    def compute_slant_range(self, pose: ImagePose, u: float, v: float) -> float | None:
+    def compute_slant_range(self, pose: ImagePose, u: float, v: float,
+                            x_offset: float = 0.0, y_offset: float = 0.0) -> float | None:
         """核心方法 — 计算从相机到射线-地平面交点的斜距。
 
         AGL <= 0 (无地面交点) 或射线指天时返回 None。
@@ -135,37 +149,66 @@ class DistanceCalculator:
         # A4: AGL 必须为正, 否则退化无解
         if self._agl(pose) <= 0:
             return None
-        world_vec, t, valid = self._world_ray(pose, u, v)
+        world_vec, t, valid = self._world_ray(pose, u, v, x_offset, y_offset)
         if not valid:
             return None
         return float(np.linalg.norm(t * world_vec))
 
     # ── 公开测距方法 ──────────────────────────────────────
 
-    def calculate_distance(self, pose: ImagePose, point: tuple[int, int]) -> dict:
-        """三角测距 — 畸变校正 + 世界射线 + 地平面交点"""
+    def calculate_distance(self, pose, point: tuple[int, int]) -> dict:
+        """三角测距 — 畸变校正 + 世界射线 + 地平面交点。
+
+        pose: ImagePose 或 DronePose。DronePose 时自动应用脱靶量修正。
+        """
         u, v = self._undistort_point(point)
-        world_vec, t, valid = self._world_ray(pose, u, v)
+        x_off = getattr(pose, 'x_offset', 0.0) or 0.0
+        y_off = getattr(pose, 'y_offset', 0.0) or 0.0
+        world_vec, t, valid = self._world_ray(pose, u, v, x_off, y_off)
         if not valid:
+            log_event(logger, logging.WARNING, "result_invalid",
+                      point=f"({point[0]},{point[1]})",
+                      reason="no_ground_intersection",
+                      agl=pose.height)
             return {"valid": False, "slant_distance": -1.0, "horizontal_distance": -1.0,
                     "height_diff": round(self._agl(pose), 2),
                     "target_world_coords": (0.0, 0.0, 0.0), "uncertainty": 0.0,
                     "uncertainty_breakdown": {"sigma_pixel": 0.0, "sigma_attitude": 0.0,
-                                              "sigma_height": 0.0, "sigma_total": 0.0}}
+                                              "sigma_height": 0.0, "sigma_total": 0.0},
+                    "pose_offset_applied": False}
 
-        tw = t * world_vec
+        agl = self._agl(pose)
+        # 脱靶量修正: 相机光心在世界系下平移 (与 triangulator._camera_center 一致)
+        R = self._build_world_rotation(pose)
+        offset_m = R @ np.array([x_off / self.camera_params.fx,
+                                  y_off / self.camera_params.fy, 0.0])
+        camera_center = offset_m + np.array([0.0, 0.0, agl])
+        target_world = camera_center + t * world_vec
+        tw = target_world - camera_center  # 从相机到目标的向量
         sd = float(np.linalg.norm(tw))
         hd = float(np.linalg.norm(tw[:2]))
         uncertainty = self._estimate_uncertainty(pose, u, v)
+
+        log_event(logger, logging.INFO, "result_calculated",
+                  point=f"({point[0]},{point[1]})",
+                  slant=sd,
+                  horizontal=hd,
+                  sigma_pixel=uncertainty["sigma_pixel"],
+                  sigma_attitude=uncertainty["sigma_attitude"],
+                  sigma_height=uncertainty["sigma_height"],
+                  sigma_total=uncertainty["sigma_total"])
 
         return {
             "valid": True,
             "slant_distance": round(sd, 2),
             "horizontal_distance": round(hd, 2),
-            "height_diff": round(self._agl(pose), 2),
-            "target_world_coords": (round(tw[0], 2), round(tw[1], 2), round(-self._agl(pose), 2)),
+            "height_diff": round(agl, 2),
+            "target_world_coords": (round(target_world[0], 2),
+                                     round(target_world[1], 2),
+                                     round(target_world[2], 2)),
             "uncertainty": round(uncertainty["sigma_total"], 2),
             "uncertainty_breakdown": uncertainty,
+            "pose_offset_applied": bool(x_off or y_off),
         }
 
     def calculate_geometric_projection(self, pose: ImagePose, point: tuple[int, int]) -> float:

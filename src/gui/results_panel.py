@@ -1,6 +1,9 @@
 """测距结果面板 — 表格展示 + 双向关联"""
 from datetime import datetime
 
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QTableWidget, QTableWidgetItem,
     QHeaderView, QPushButton, QHBoxLayout, QLabel, QMenu,
@@ -15,6 +18,7 @@ _COLS = [
     "水平(m)", "高度差(m)", "不确定度(m)",
     "世界X", "世界Y", "世界Z",
     "质量", "方法",
+    "reproj(px)", "基线(m)", "帧数",
     "参考_GPS(m)", "参考_混合(m)", "绝误(m)", "相误(%)",
 ]
 _COL_KEYS = [
@@ -23,6 +27,7 @@ _COL_KEYS = [
     "horizontal_distance", "height_diff", "uncertainty",
     "world_x", "world_y", "world_z",
     "quality", "method",
+    "reproj_err", "baseline", "num_frames",
     "ref_dist_gps", "ref_dist_mixed", "abs_error", "rel_error_pct",
 ]
 
@@ -52,7 +57,8 @@ class ResultsPanel(QWidget):
             return
         try:
             widths_int = [int(w) for w in widths]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as e:
+            logger.debug("event=column_widths_restore_failed err=%s", e)
             return
         for i, w in enumerate(widths_int):
             if 0 < i < self._table.columnCount() and w > 20:
@@ -116,8 +122,10 @@ class ResultsPanel(QWidget):
         self._results.clear()
         self._table.setRowCount(0)
 
-    def _make_row(self, idx: int, pt: tuple, r: dict) -> dict:
+    @staticmethod
+    def _make_row(idx: int, pt: tuple, r: dict) -> dict:
         wc = r.get('target_world_coords', (0, 0, 0))
+        tri = r.get('tri_result') or {}
         return {
             "index": idx,
             "timestamp": datetime.now().strftime("%H:%M:%S"),
@@ -132,8 +140,11 @@ class ResultsPanel(QWidget):
             "world_x": float(wc[0]) if wc else 0,
             "world_y": float(wc[1]) if len(wc) > 1 else 0,
             "world_z": float(wc[2]) if len(wc) > 2 else 0,
-            "quality": self._fmt_quality(r.get("quality")),
+            "quality": ResultsPanel._fmt_quality(r.get("quality")),
             "method": r.get("method", "地平面"),
+            "reproj_err": tri.get("reprojection_error"),
+            "baseline": tri.get("baseline"),
+            "num_frames": tri.get("num_frames"),
             "ref_dist_gps": None,
             "ref_dist_mixed": None,
             "abs_error": None,
@@ -175,7 +186,8 @@ class ResultsPanel(QWidget):
             return q
         try:
             v = float(q)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as e:
+            logger.debug("event=quality_format_failed value=%r err=%s", q, e)
             return str(q)
         if v >= 0.6:
             return f"正常({v:.2f})"

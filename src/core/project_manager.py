@@ -41,14 +41,19 @@ def build_project(
     row_gps_data: list[dict | None],
 ) -> dict:
     """构建 v1.4 工程文件数据结构"""
+    params = {
+        "变焦倍数": zoom_factor,
+        "地面高程": ground_elevation,
+    }
+    if pose is not None:
+        # P0.2: 持久化脱靶量
+        params["X脱靶量"] = float(getattr(pose, "x_offset", 0.0) or 0.0)
+        params["Y脱靶量"] = float(getattr(pose, "y_offset", 0.0) or 0.0)
     project = {
         "version": "1.4",
         "来源": source_path,
         "标注图": annotated_img_path,
-        "参数": {
-            "变焦倍数": zoom_factor,
-            "地面高程": ground_elevation,
-        },
+        "参数": params,
         "姿态": pose_to_dict(pose) if pose else None,
         "相机GPS": {
             "纬度": camera_gps.latitude,

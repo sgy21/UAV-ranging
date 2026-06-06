@@ -1,4 +1,7 @@
 """相机参数编辑面板"""
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QDoubleSpinBox,
     QSpinBox, QPushButton, QHBoxLayout, QGroupBox, QLabel,
@@ -127,7 +130,10 @@ class CameraPanel(QWidget):
             from src.ranging.camera_model import CameraParams
             cp = CameraParams.from_yaml(path)
             self.load_from_config(cp)
+            logger.info("event=camera_loaded path=%s fx=%.1f fy=%.1f cx=%.1f cy=%.1f",
+                        path, cp.fx, cp.fy, cp.cx, cp.cy)
         except Exception as e:
+            logger.error("event=camera_load_failed path=%s err=%s", path, e)
             QMessageBox.warning(self, "加载失败", str(e))
 
     def _apply(self):

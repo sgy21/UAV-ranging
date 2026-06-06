@@ -4,6 +4,7 @@ help:
 	@echo "常用命令: install / test / lint / format / build / clean"
 
 install:
+	pip install -r requirements.txt
 	pip install -e ".[dev]"
 	pip install pytest pytest-cov pre-commit
 

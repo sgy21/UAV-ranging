@@ -10,6 +10,7 @@ from src.utils.logger import get_logger, log_event, bind_context, clear_context
 
 logger = get_logger(__name__)
 
+from PySide6.QtCore import Qt, QThread, Signal, QObject
 from PySide6.QtWidgets import (
     QMainWindow, QSplitter, QTabWidget, QToolBar,
     QFileDialog, QMessageBox, QStatusBar, QLabel,
@@ -20,10 +21,18 @@ from PySide6.QtWidgets import (
     QToolButton,
 )
 from PySide6.QtGui import QShortcut
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QObject
 from PySide6.QtGui import QAction, QKeySequence, QDoubleValidator, QFont
 import cv2
 import numpy as np
+
+
+class _OSDProgressBridge(QObject):
+    """跨线程桥接: worker 线程回调 → Qt 信号 → UI 更新。
+    必须模块级定义 (Signal 只能在类定义时声明), 实例必须挂在 self 上 (否则局部变量被 GC)。
+    """
+    progress = Signal(int, int, str)  # cur, tot, phase
+
 
 from src.pose import DronePose
 from src.ranging import CameraParams, DistanceCalculator, ErrorEvaluator
@@ -42,12 +51,11 @@ from src.gui.results_panel import ResultsPanel
 from src.gui.camera_panel import CameraPanel
 from src.gui.pose_panel import PosePanel
 from src.gui.video_worker import VideoWorker
-from src.gui.osd_worker import OSDWorker
+
 from src.gui.tracking_worker import TrackingWorker
 from src.gui.distance_chart import DistanceChart
 
-from src.pose.osd_extractor import OSDExtractor, OSDPreprocessor, OSDLookup
-from PySide6.QtCore import QThread
+from src.pose.osd_extractor import OSDPreprocessor, OSDLookup
 
 LEFT_WIDTH = 280
 PROJECT_ROOT = Path(sys._MEIPASS) if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent.parent.parent
@@ -141,6 +149,8 @@ class MainWindow(QMainWindow):
         self._video_worker: VideoWorker | None = None
         self._video_path: str = ""
         self._video_frame_idx: int = 0
+        self._video_fps: float = 30.0  # 加载视频时更新
+        self._play_speed: float = 1.0  # 1.0 = 正常速度
         self._video_total_frames: int = 0
         self._current_frame: np.ndarray | None = None
         self._is_video_mode: bool = False
@@ -152,12 +162,12 @@ class MainWindow(QMainWindow):
         self._tracking_thread: QThread | None = None
         self._tracking_worker: TrackingWorker | None = None
 
-        self._osd_worker: OSDWorker | None = None
-        self._osd_extractor: OSDExtractor | None = None
-        self._osd_lookup: OSDLookup | None = None  # P0.1: 查表读 OSD
+        self._osd_lookup: OSDLookup | None = None  # 查表读 OSD
         self._osd_preprocessor: OSDPreprocessor | None = None
         self._osd_preprocess_thread: QThread | None = None
-        self._osd_extracting: bool = False
+        self._cached_longitude: float | None = None
+        self._cached_latitude: float | None = None
+
         self._camera_gps: GeodeticCoord | None = None
         self._selected_row: int = -1
         self._calib_mgr = CalibrationManager(PROJECT_ROOT / "config" / "calibration_points.json")
@@ -237,12 +247,46 @@ class MainWindow(QMainWindow):
         self._btn_play.setProperty("btn", "primary")
         self._btn_play.setToolTip("播放/暂停视频 (快捷键: Space)")
         self._btn_play.clicked.connect(self._toggle_video_play)
+
+        # 快退/快进 按钮
+        self._btn_back_10 = QPushButton("⟪ 10s")
+        self._btn_back_10.setToolTip("后退 10 秒 (Shift+Left)")
+        self._btn_back_10.clicked.connect(lambda: self._seek_relative(-10.0))
+        self._btn_back_1 = QPushButton("⟨ 1s")
+        self._btn_back_1.setToolTip("后退 1 秒 / 1 帧 (Left)")
+        self._btn_back_1.clicked.connect(lambda: self._seek_relative(-1.0))
+        self._btn_fwd_1 = QPushButton("1s ⟩")
+        self._btn_fwd_1.setToolTip("前进 1 秒 / 1 帧 (Right)")
+        self._btn_fwd_1.clicked.connect(lambda: self._seek_relative(1.0))
+        self._btn_fwd_10 = QPushButton("10s ⟫")
+        self._btn_fwd_10.setToolTip("前进 10 秒 (Shift+Right)")
+        self._btn_fwd_10.clicked.connect(lambda: self._seek_relative(10.0))
+
         self._video_slider = QSlider(Qt.Orientation.Horizontal)
         self._video_slider.sliderMoved.connect(self._seek_video)
         self._lbl_frame = QLabel("帧: 0/0")
+        self._lbl_time = QLabel("00:00 / 00:00")
+        self._lbl_time.setStyleSheet("color: #555; font-family: monospace; font-size: 12px;")
+        self._lbl_time.setMinimumWidth(110)
+
+        # 播放速度下拉
+        from PySide6.QtWidgets import QComboBox
+        self._cmb_speed = QComboBox()
+        self._cmb_speed.addItems(["0.25×", "0.5×", "1×", "1.5×", "2×", "4×"])
+        self._cmb_speed.setCurrentText("1×")
+        self._cmb_speed.setToolTip("播放速度")
+        self._cmb_speed.setMaximumWidth(70)
+        self._cmb_speed.currentTextChanged.connect(self._on_speed_changed)
+
+        vc_layout.addWidget(self._btn_back_10)
+        vc_layout.addWidget(self._btn_back_1)
         vc_layout.addWidget(self._btn_play)
-        vc_layout.addWidget(self._video_slider)
+        vc_layout.addWidget(self._btn_fwd_1)
+        vc_layout.addWidget(self._btn_fwd_10)
+        vc_layout.addWidget(self._video_slider, stretch=1)
+        vc_layout.addWidget(self._lbl_time)
         vc_layout.addWidget(self._lbl_frame)
+        vc_layout.addWidget(self._cmb_speed)
         self._video_controls.setVisible(False)
         ia_layout.addWidget(self._video_controls)
 
@@ -542,9 +586,9 @@ class MainWindow(QMainWindow):
         sep = QLabel("")
         sep.setFixedHeight(4)
         layout.addWidget(sep)
-        self._btn_extract_osd = QPushButton("提取OSD姿态")
+        self._btn_extract_osd = QPushButton("重新提取OSD")
         self._btn_extract_osd.setProperty("btn", "secondary")
-        self._btn_extract_osd.setToolTip("对当前视频帧做 OCR 提取方位/俯仰/滚转 + 高度")
+        self._btn_extract_osd.setToolTip("重新扫描全视频, 提取全部 OSD 参数 (角度+变焦+ENH) 并缓存")
         self._btn_extract_osd.setEnabled(False)
         self._btn_extract_osd.clicked.connect(self._on_extract_osd_clicked)
         self._lbl_osd_status = QLabel("")
@@ -592,8 +636,6 @@ class MainWindow(QMainWindow):
         self._viewer.hover_moved.connect(self._on_hover_moved)
         self._camera_panel.params_changed.connect(self._on_camera_changed)
         self._pose_panel.pose_changed.connect(self._on_pose_changed)
-        # P0.3: PosePanel 的地面高程变化, 同步到 main_window 并重算
-        self._pose_panel._input_ground_elev.editingFinished.connect(self._sync_ground_elevation_from_panel)
         self._results_panel.clear_requested.connect(self._clear_all)
         self._results_panel.export_requested.connect(self._export_csv)
         self._results_panel.row_selected.connect(self._on_table_row_selected)
@@ -732,6 +774,13 @@ class MainWindow(QMainWindow):
         ground = params.get("地面高程")
         if ground is not None:
             self._input_ground_elev._input.setText(str(float(ground)))
+        # P0.2: 脱靶量
+        x_off = params.get("X脱靶量")
+        if x_off is not None and self._pose_panel._input_x_offset is not None:
+            self._pose_panel._input_x_offset.setText(str(float(x_off)))
+        y_off = params.get("Y脱靶量")
+        if y_off is not None and self._pose_panel._input_y_offset is not None:
+            self._pose_panel._input_y_offset.setText(str(float(y_off)))
 
         # GPS (可选)
         gps = data.get("相机GPS")
@@ -769,6 +818,7 @@ class MainWindow(QMainWindow):
         self._video_path = path
         self._is_video_mode = True
         self._video_total_frames = total
+        self._video_fps = fps if fps > 0 else 30.0
         self._video_frame_idx = 0
         self._frame_counter = 0
         self._clear_all()
@@ -779,6 +829,7 @@ class MainWindow(QMainWindow):
         self._video_slider.setRange(0, total - 1)
         self._video_slider.setValue(0)
         self._lbl_frame.setText(f"帧: 1/{total}")
+        self._update_time_label()
         self._btn_play.setText("播放")
         self._btn_start_track.setEnabled(False)
         self._start_video_worker(path)
@@ -954,6 +1005,13 @@ class MainWindow(QMainWindow):
         self._input_ground_elev._input.setText(str(self._ground_elevation))
         self._zoom_factor = float(params.get("变焦倍数", 1.0))
         self._input_zoom._input.setText(str(self._zoom_factor))
+        # P0.2: 脱靶量
+        x_off_p = params.get("X脱靶量")
+        if x_off_p is not None and self._pose_panel._input_x_offset is not None:
+            self._pose_panel._input_x_offset.setText(str(float(x_off_p)))
+        y_off_p = params.get("Y脱靶量")
+        if y_off_p is not None and self._pose_panel._input_y_offset is not None:
+            self._pose_panel._input_y_offset.setText(str(float(y_off_p)))
 
         # 恢复相机
         cam_data = _g("相机", "camera")
@@ -1081,6 +1139,7 @@ class MainWindow(QMainWindow):
         self._btn_start_track.setEnabled(False)
         self._start_video_worker(path)
         self._right_status.setText(f"当前显示：视频 — {Path(path).name}")
+        self._start_osd_preprocessor(path)
         self._update_status()
 
     def _open_pose_at(self, path: str):
@@ -1100,19 +1159,55 @@ class MainWindow(QMainWindow):
     # 多帧窗口追踪 + 三角化 (B1)
     # ═══════════════════════════════════════════════════════════════
 
+    def _get_pose_at_for_triangulation(self, frame_idx: int):
+        """多帧三角化用: 优先 OSDLookup, 其次 PosePanel.pose_at_index, 最后静态 _pose。"""
+        # P1: OSDLookup 优先 (查表 + 插值, 含 H 字段)
+        if (self._is_video_mode and self._osd_lookup is not None
+                and self._osd_lookup.has_data()):
+            cached = self._osd_lookup.get_pose_at(frame_idx)
+            if cached is not None:
+                # 用户手动改的高度/脱靶量优先
+                cur = self._pose_panel.current_pose()
+                h = cur.height if (cur and cur.height > 0) else (cached.get("height") or 0.0)
+                x_off = cur.x_offset if (cur and cur.x_offset) else (cached.get("x_offset") or 0.0)
+                y_off = cur.y_offset if (cur and cur.y_offset) else (cached.get("y_offset") or 0.0)
+                if cached.get("azimuth_angle") is not None:
+                    from src.pose.pose_model import DronePose
+                    return DronePose(
+                        azimuth_angle=cached.get("azimuth_angle") or 0.0,
+                        pitch_angle=cached.get("pitch_angle") or 0.0,
+                        roll_angle=cached.get("roll_angle") or 0.0,
+                        height=h,
+                        x_offset=x_off,
+                        y_offset=y_off,
+                        zoom=cached.get("zoom") or 1.0,
+                    )
+        # PosePanel.pose_at_index (PoseSequence 插值)
+        if self._pose_panel.pose_count() > 0:
+            return self._pose_panel.pose_at_index(frame_idx)
+        # 静态 pose
+        return self._pose
+
+    def _has_pose_source_for_triangulation(self) -> bool:
+        """多帧三角化的姿态源可用性: OSDLookup 优先, PosePanel 序列次之。"""
+        if (self._is_video_mode and self._osd_lookup is not None
+                and self._osd_lookup.has_data()):
+            return True
+        return self._pose_panel.pose_count() > 0
+
     def _do_multi_frame_ranging(self, click_x: int, click_y: int) -> dict | None:
-        """委托至 tracking_service.multi_frame_ranging"""
+        """委托至 tracking_service.multi_frame_ranging (用 OSDLookup 优先的 pose 源)。"""
         return multi_frame_ranging(
             video_path=self._video_path,
             current_frame=self._current_frame,
             click_x=click_x,
             click_y=click_y,
-            pose_at_index_fn=self._pose_panel.pose_at_index,
+            pose_at_index_fn=self._get_pose_at_for_triangulation,
             active_camera=self._active_camera,
             ground_elevation=self._ground_elevation,
             target_frame=self._video_frame_idx,
             total_frames=self._video_total_frames,
-            pose_count_fn=self._pose_panel.pose_count,
+            pose_count_fn=self._has_pose_source_for_triangulation,
         )
 
     # ═══════════════════════════════════════════════════════════════
@@ -1140,7 +1235,22 @@ class MainWindow(QMainWindow):
         if pose is None:
             self._status_label.setText("请先加载姿态文件"); return
         if pose.height <= 0:
-            self._status_label.setText("请在姿态面板中设置无人机高度"); return
+            # Bug E: 明确告诉用户为何 AGL=0, 是 OSD 未就绪 还是 手动没填
+            if self._is_video_mode and self._osd_lookup is None:
+                self._status_label.setText(
+                    "OSD 提取未启动或未就绪 — 请等待 'OSD 已就绪' 后再选点, 或手动填高度")
+            elif self._is_video_mode and self._osd_lookup is not None and not self._osd_lookup.has_data():
+                self._status_label.setText("OSD 提取中 — 请等待完成后选点, 或手动填高度")
+            else:
+                self._status_label.setText("请在姿态面板中设置无人机高度 (高度 > 0)")
+            return
+        # Bug E: AGL=0 时同样提示 (height==ground_elev)
+        agl = pose.height - self._ground_elevation
+        if agl <= 0:
+            self._status_label.setText(
+                f"AGL={agl:.1f}m ≤ 0 (海拔{pose.height:.1f}m - 地面{self._ground_elevation:.1f}m) — "
+                f"请调整地面高程")
+            return
         point = (x, y)
         self._selected_points.append(point)
 
@@ -1152,13 +1262,19 @@ class MainWindow(QMainWindow):
         result['fused_distance'] = result['slant_distance']
         result['method'] = "地平面"
 
-        # 视频模式 + PoseSequence → 尝试多帧三角化提升精度
-        if self._is_video_mode and self._pose_panel.has_sequence and self._active_camera:
+        # 视频模式 + PoseSequence 或 OSDLookup → 尝试多帧三角化提升精度
+        if self._is_video_mode and self._active_camera and self._has_pose_source_for_triangulation():
             self._status_label.setText("多帧三角化中...")
             tri_result = self._do_multi_frame_ranging(x, y)
             if tri_result:
                 result['tri_result'] = tri_result
-                result['method'] = "多帧三角化+地平面"
+                n_frames = tri_result.get('num_frames', 1)
+                reproj = tri_result.get('reprojection_error', 0.0)
+                baseline = tri_result.get('baseline', 0.0)
+                if n_frames >= 2 and baseline >= 0.5:
+                    result['method'] = f"多帧({n_frames},基线{baseline:.1f}m,reproj{reproj:.1f}px)"
+                else:
+                    result['method'] = f"多帧退化→单帧(baseline={baseline:.1f}m)"
                 result['slant_distance'] = tri_result['slant_distance']
                 result['horizontal_distance'] = tri_result['horizontal_distance']
                 result['height_diff'] = tri_result.get('height_diff', result['height_diff'])
@@ -1168,6 +1284,10 @@ class MainWindow(QMainWindow):
                                                       round(float(wc[1]), 2),
                                                       round(float(wc[2]), 2))
 
+        # P1.5: 视频模式下存储逐帧相机 GPS
+        if self._is_video_mode and self._osd_lookup is not None and self._osd_lookup.has_data():
+            result["_camera_gps_at_frame"] = self._osd_lookup.get_gps_at(self._video_frame_idx)
+
         self._results.append(result)
         self._results_panel.add_result(point, result)
         self._viewer.set_points(self._selected_points)
@@ -1176,10 +1296,12 @@ class MainWindow(QMainWindow):
         self._tabs.setCurrentWidget(self._results_panel)
         self._update_status()
 
-        # 视频模式：初始化跟踪器
+        # 视频模式：初始化跟踪器 (EKF 模式: 传入 3D 世界坐标)
         init_dist = result['slant_distance']
         if self._is_video_mode and self._current_frame is not None:
-            self._add_tracker(point, init_dist)
+            wc = result.get('target_world_coords')
+            init_xyz = np.array([float(wc[0]), float(wc[1]), float(wc[2])]) if wc else None
+            self._add_tracker(point, init_dist, initial_world_xyz=init_xyz)
         elif self._is_video_mode:
             self._btn_start_track.setEnabled(True)
 
@@ -1353,7 +1475,8 @@ class MainWindow(QMainWindow):
         self._btn_stop_track.setEnabled(False)
         self._lbl_track_status.setText("未启动")
         self._lbl_track_status.setStyleSheet("font-size: 12px; color: #888;")
-        self._stop_osd_worker()
+        if self._osd_preprocessor:
+            self._osd_preprocessor.cancel()
         self._btn_extract_osd.setEnabled(False)
         self._lbl_osd_status.setText("")
         self._selected_row = -1
@@ -1542,8 +1665,23 @@ class MainWindow(QMainWindow):
             f" | 绝误: {error_data['abs_error']:+.2f}m" if error_data else ""))
 
     def _calc_gps_error(self, row: int, point_gps: dict) -> dict | None:
-        """计算 GPS 参考距离与误差；委托至 ranging_service"""
-        if self._camera_gps is None or not self._camera_gps.is_valid():
+        """计算 GPS 参考距离与误差；委托至 ranging_service。
+
+        视频模式优先使用逐帧相机 GPS (来自 OSDLookup), 降级使用静态 camera_gps。
+        """
+        cam_gps = self._camera_gps
+        # P1.5: 优先使用逐帧 GPS
+        if row < len(self._results):
+            frame_gps = self._results[row].get("_camera_gps_at_frame")
+            if frame_gps and frame_gps.get("latitude") is not None \
+                    and frame_gps.get("longitude") is not None:
+                from src.utils.gps_utils import GeodeticCoord
+                cam_gps = GeodeticCoord(
+                    latitude=frame_gps["latitude"],
+                    longitude=frame_gps["longitude"],
+                    altitude=frame_gps.get("height"),
+                )
+        if cam_gps is None or not cam_gps.is_valid():
             return None
         if self._pose is None:
             return None
@@ -1553,7 +1691,7 @@ class MainWindow(QMainWindow):
         slant = self._results[row].get("slant_distance", 0)
         return calc_gps_error_full(
             slant_distance=slant,
-            camera_gps=self._camera_gps,
+            camera_gps=cam_gps,
             point_gps=point_gps,
             pose_height=self._pose.height,
             ground_elevation=self._ground_elevation,
@@ -1577,14 +1715,19 @@ class MainWindow(QMainWindow):
             if cached is not None and any(cached.get(k) is not None
                                           for k in ("azimuth_angle", "pitch_angle", "roll_angle")):
                 from src.pose.pose_model import DronePose
-                # 用户手动改的高度优先
+                # 用户手动改的高度/脱靶量优先
                 panel = self._pose_panel.current_pose()
                 height = panel.height if (panel and panel.height > 0) else (cached.get("height") or 0.0)
+                x_off = panel.x_offset if (panel and panel.x_offset) else (cached.get("x_offset") or 0.0)
+                y_off = panel.y_offset if (panel and panel.y_offset) else (cached.get("y_offset") or 0.0)
                 return DronePose(
                     azimuth_angle=cached.get("azimuth_angle") or 0.0,
                     pitch_angle=cached.get("pitch_angle") or 0.0,
                     roll_angle=cached.get("roll_angle") or 0.0,
                     height=height,
+                    x_offset=x_off,
+                    y_offset=y_off,
+                    zoom=cached.get("zoom") or 1.0,
                 )
         # 视频模式 + PoseSequence → 帧插值
         if self._is_video_mode and self._pose_panel.pose_count() > 0:
@@ -1676,13 +1819,8 @@ class MainWindow(QMainWindow):
         self._pose = pose; self._update_status()
         self._update_selection_mode_state()
 
-    def _sync_ground_elevation_from_panel(self):
-        """PosePanel 地面高程变化 → 同步到 self._ground_elevation + 重算结果。"""
-        self._ground_elevation = self._pose_panel.ground_elevation()
-        self._update_status()
-        self._recalculate_results()
-
     def _on_ground_elevation_changed(self):
+        """左侧"参数配置"地面高程编辑 → 同步到 self._ground_elevation + PosePanel + 重算。"""
         try:
             self._ground_elevation = float(self._input_ground_elev._input.text())
         except ValueError as e:
@@ -1691,7 +1829,10 @@ class MainWindow(QMainWindow):
             self._ground_elevation = 0.0
         if self._calculator:
             self._calculator.ground_elevation = self._ground_elevation
+        # 同步到 PosePanel 只读字段 + AGL 标签
+        self._pose_panel.set_ground_elevation(self._ground_elevation)
         self._update_status()
+        self._recalculate_results()
 
     def _on_zoom_changed(self):
         try:
@@ -1756,209 +1897,136 @@ class MainWindow(QMainWindow):
                 )
 
     # ═══════════════════════════════════════════════════════════════
-    # OSD 姿态提取
+    # ═══════════════════════════════════════════════════════════════
+    # OSD 预处理管线 — 全视频扫描 → .osd.npz → 查表读取
     # ═══════════════════════════════════════════════════════════════
 
-    def _start_osd_extraction(self, video_path: str):
-        self._stop_osd_worker()
-        self._osd_worker = OSDWorker(video_path, interval=5)
-        self._osd_worker.progress.connect(lambda cur, tot: self._on_osd_progress(cur, tot))
-        fps = self._video_worker.fps if self._video_worker else 20.0
-        self._osd_worker.finished.connect(lambda results: self._on_osd_finished(results, fps))
-        self._osd_worker.error.connect(self._on_osd_error)
-        self._osd_extracting = True
-        self._osd_worker.start()
-        self._status_label.setText("后台提取 OSD 姿态中...")
-
-    def _on_osd_progress(self, current: int, total: int):
-        pct = current * 100 // total if total > 0 else 0
-        self._status_label.setText(f"OSD 提取中... {pct}% ({current}/{total})")
-        self._lbl_osd_status.setText(f"OSD提取中... {pct}%")
-        self._lbl_osd_status.setStyleSheet("font-size: 11px; color: #1565C0;")
-        self._pose_panel.set_osd_progress(current, total)
-
-    def _on_osd_finished(self, results: list, fps: float):
-        self._osd_extracting = False
-        self._pose_panel.hide_osd_progress()
-        if results:
-            json_path = Path(self._video_path).with_suffix('.json')
-            try:
-                with open(json_path, 'w', encoding='utf-8') as f:
-                    json.dump(results, f, ensure_ascii=False, indent=2)
-                self._status_label.setText(
-                    f"OSD 姿态已提取: {len(results)} 采样点 | 已保存至 {json_path.name}")
-            except Exception as e:
-                logger.error("event=osd_save_failed path=%s err=%s", json_path, e)
-                self._status_label.setText(
-                    f"OSD 姿态已提取: {len(results)} 采样点 | 保存文件失败")
-
-            self._pose_panel.load_osd_sequence(results, fps)
-            self._pose = self._pose_panel.current_pose()
-            self._update_selection_mode_state()
-            self._lbl_osd_status.setText(
-                f"OSD姿态: {len(results)} 采样点 (已就绪)")
-            self._lbl_osd_status.setStyleSheet(
-                "font-size: 11px; color: #2E7D32; font-weight: bold;")
-        else:
-            self._status_label.setText("OSD 提取完成但无有效数据")
-            self._lbl_osd_status.setText("OSD姿态: 无有效数据")
-            self._lbl_osd_status.setStyleSheet("font-size: 11px; color: #C62828;")
-
-    def _on_osd_error(self, msg: str):
-        self._osd_extracting = False
-        self._pose_panel.hide_osd_progress()
-        self._status_label.setText(f"OSD 提取失败: {msg}")
-        self._lbl_osd_status.setText("OSD提取失败")
-        self._lbl_osd_status.setStyleSheet("font-size: 11px; color: #C62828;")
-
-    def _stop_osd_worker(self):
-        if self._osd_worker:
-            self._osd_worker.cancel()
-            self._osd_worker.wait()
-            self._osd_worker = None
-        self._osd_extracting = False
-
-    # ── P0.1 OSD 预处理器管理 ────────────────────────────────
-
     def _start_osd_preprocessor(self, video_path: str):
-        """启动后台预处理: 扫描整段视频, 写 sidecar JSON。
+        """启动后台预处理: 扫描整段视频 → .osd.npz 缓存。
 
         如果已有缓存, 直接加载; 否则启动 QThread 跑 OSDPreprocessor。
         """
-        from src.pose.osd_extractor import OSDPreprocessor as _OSP
-        cache_path = _OSP.cache_path_for(video_path)
+        cache_path = OSDPreprocessor.cache_path_for(video_path)
         if Path(cache_path).exists():
             try:
                 self._osd_lookup = OSDLookup(cache_path)
                 meta = self._osd_lookup.meta
                 self._status_label.setText(
-                    f"OSD 缓存已加载 ({meta.get('samples_extracted', '?')} 帧中值, "
+                    f"OSD 缓存已加载 ({meta.get('samples_extracted', '?')} 采样, "
                     f"步长 {meta.get('stride', '?')}, "
                     f"上次提取 {meta.get('extracted_at', '?')[:10]})")
                 return
-            except (OSError, json.JSONDecodeError) as e:
+            except (OSError, ValueError) as e:
                 logger.warning("OSD cache load failed, will re-extract: %s", e)
 
-        # 启动后台线程
+        # 启动后台线程 (带进度回调, 跨线程安全)
         self._osd_preprocess_thread = QThread(self)
-        worker = _OSP(video_path)
+
+        # 桥接: worker 线程回调 → Qt 信号 → UI 更新
+        # 必须挂到 self 上, 否则局部变量会被 GC, worker 线程调 emit 时报
+        # "SignalInstance object was already deleted"
+        self._osd_progress_bridge = _OSDProgressBridge(self)
+        def _on_progress(cur: int, tot: int, phase: str = "scanning"):
+            pct = cur * 100 // tot if tot else 0
+            phase_text = {
+                "warming_up": "OCR 模型预热中",
+                "scanning": "采样中",
+            }.get(phase, phase)
+            self._lbl_osd_status.setText(f"OSD {phase_text} ({pct}%)")
+            self._pose_panel.set_osd_progress(cur, tot)
+        self._osd_progress_bridge.progress.connect(
+            _on_progress, Qt.ConnectionType.QueuedConnection)
+        self._pose_panel.set_osd_progress(0, 1)
+        self._lbl_osd_status.setText("OSD 启动中...")
+
+        worker = OSDPreprocessor(video_path, progress_cb=self._osd_progress_bridge.progress.emit)
         worker.moveToThread(self._osd_preprocess_thread)
         self._osd_preprocess_thread.started.connect(worker.run)
-        self._osd_preprocess_thread.finished.connect(
-            lambda: self._on_osd_preprocess_finished(cache_path, worker))
+        # 用 worker.finished 而不是 QThread.finished, 后者在 moveToThread + 普通方法 run 模式下
+        # 不可靠。worker 自己 emit 完成后, 主线程进入加载流程。
+        worker.finished.connect(
+            lambda path, w: self._on_osd_preprocess_finished(path, w))
+        # 不用 QThread.finished 兜底 — 它在 worker.finished 之前触发, 此时 cache 文件
+        # 还没写完, 会误报"提取失败"。worker.finished 已足够可靠。
         self._osd_preprocessor = worker
         self._osd_preprocess_thread.start()
-        self._status_label.setText("OSD 提取中 (高精度模式) — 可继续浏览, 完成后自动就绪")
+        self._status_label.setText("OSD 提取中 (全字段高精度) — 可继续浏览, 完成后自动就绪")
 
     def _on_osd_preprocess_finished(self, cache_path: str, worker):
         """预处理完成, 加载 cache。"""
         self._osd_preprocessor = None
         if self._osd_preprocess_thread is not None:
             self._osd_preprocess_thread = None
+        self._pose_panel.hide_osd_progress()
         if not Path(cache_path).exists():
             self._status_label.setText("OSD 提取失败 (查看日志)")
+            self._lbl_osd_status.setText("提取失败")
             return
         try:
             self._osd_lookup = OSDLookup(cache_path)
             meta = self._osd_lookup.meta
-            msg = f"OSD 已就绪 ({meta.get('samples_extracted', '?')} 采样, "
+            n = meta.get('samples_extracted', '?')
+            elapsed = meta.get('elapsed_seconds', '?')
+            self._lbl_osd_status.setText(
+                f"OSD 就绪 ({n} 采样, {elapsed}s) — PosePanel 现可显示全部姿态/ENH")
+            msg = f"OSD 已就绪 ({n} 采样, "
             if meta.get("cancelled"):
                 msg += "用户取消, 部分就绪) — "
             else:
-                msg += f"用时 {meta.get('elapsed_seconds', '?')}s) — "
-            msg += "PosePanel 现可显示海拔/经纬度"
+                msg += f"用时 {elapsed}s) — "
+            msg += "PosePanel 现可显示全部姿态/ENH"
             self._status_label.setText(msg)
             # 立即把当前帧的姿态刷新到 PosePanel
             self._refresh_pose_from_lookup()
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, ValueError) as e:
             logger.error("OSD cache load after preprocess failed: %s", e)
             self._status_label.setText("OSD 缓存加载失败")
+            self._lbl_osd_status.setText("缓存加载失败")
 
     def _refresh_pose_from_lookup(self):
         """按当前 video frame_idx 从 OSDLookup 查姿态, 同步到 PosePanel。
-        不覆盖用户手动修改的字段 (高度)。
+
+        纯查表模式: 仅在 OSD 缓存就绪时有效。
         """
-        if self._osd_lookup is None or not self._osd_lookup.has_data():
+        if self._osd_lookup is None:
+            self._status_label.setText("OSD 缓存未就绪 — 请等待预处理完成 (查看进度)")
+            return
+        if not self._osd_lookup.has_data():
+            self._status_label.setText("OSD 缓存为空 — 请点击 '重新提取OSD'")
             return
         pose = self._osd_lookup.get_pose_at(self._video_frame_idx)
         if pose is None:
             return
-        # 只在 PosePanel 当前高度 = 0 时才用 OSD 高度, 避免覆盖用户输入
-        cur = self._pose_panel.current_pose()
+
+        panel = self._pose_panel
+        # ENH: 只在当前高度 = 0 时才覆盖, 避免覆盖用户手动输入
+        cur = panel.current_pose()
         if cur is None or cur.height <= 0:
             if pose.get("height") is not None and pose["height"] > 0:
-                self._input_height.setText(f"{pose['height']:.1f}")
-        # 角度/变焦总是覆盖 (OCR 比手输更准)
+                panel._input_height.setText(f"{pose['height']:.1f}")
+        # 经纬度: 总是刷新 (用户不手动输入)
+        if pose.get("longitude") is not None:
+            self._cached_longitude = pose["longitude"]
+        if pose.get("latitude") is not None:
+            self._cached_latitude = pose["latitude"]
+        # 角度/变焦: 总是从缓存覆盖
         if pose.get("azimuth_angle") is not None:
-            self._input_azimuth.setText(f"{pose['azimuth_angle']:.2f}")
+            panel._input_azimuth.setText(f"{pose['azimuth_angle']:.2f}")
         if pose.get("pitch_angle") is not None:
-            self._input_pitch.setText(f"{pose['pitch_angle']:.2f}")
+            panel._input_pitch.setText(f"{pose['pitch_angle']:.2f}")
         if pose.get("roll_angle") is not None:
-            self._input_roll.setText(f"{pose['roll_angle']:.2f}")
+            panel._input_roll.setText(f"{pose['roll_angle']:.2f}")
         if pose.get("zoom") is not None and pose["zoom"] > 0:
             self._input_zoom._input.setText(f"{pose['zoom']:.2f}")
-        self._pose = self._pose_panel.current_pose()
-        self._pose_panel.hide_osd_progress()
+        self._pose = panel.current_pose()
+        panel.update_agl_label()
 
     def _on_extract_osd_clicked(self):
-        """手动触发 OSD 姿态提取"""
+        """手动触发全视频 OSD 预提取 (覆盖已有缓存)。"""
         if not self._video_path:
             return
-        self._stop_osd_worker()
-        self._start_osd_extraction(self._video_path)
-
-    def _get_osd_extractor(self) -> OSDExtractor:
-        """懒加载 OSDExtractor 实例（用于单帧实时 OCR）"""
-        if self._osd_extractor is None:
-            shape = self._viewer.image_shape
-            w, h = (shape[1], shape[0]) if shape else (1920, 1080)
-            self._osd_extractor = OSDExtractor(frame_width=w, frame_height=h)
-        return self._osd_extractor
-
-    def _ocr_current_frame(self) -> DronePose | None:
-        """对当前暂停帧实时 OCR 提取姿态（仅角度+变焦，不含 GPS/高度）"""
-        if self._current_frame is None:
-            return None
-        try:
-            extractor = self._get_osd_extractor()
-            data = extractor.extract(self._current_frame)
-            pose_data = data.get("姿态", {})
-            # 至少要有任一角度非零
-            has_any = (pose_data.get("azimuth_angle", 0) != 0
-                       or pose_data.get("pitch_angle", 0) != 0
-                       or pose_data.get("roll_angle", 0) != 0)
-            if not has_any:
-                return None
-            pose = DronePose.from_dict(pose_data)
-            params = data.get("参数", {})
-            zoom = params.get("变焦倍数", 1.0)
-            if zoom != 1.0 and self._zoom_factor == 1.0:
-                self._input_zoom._input.setText(str(zoom))
-                self._on_zoom_changed()
-            return pose
-        except Exception as e:
-            logger.warning("event=realtime_ocr_failed err=%s", e, exc_info=True)
-            self._status_label.setText(f"OCR 识别失败 — {e}")
-            return None
-
-    def _try_auto_ocr(self):
-        """暂停后自动 OCR 填充 PosePanel（延迟执行，不阻塞暂停动画）"""
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(200, self._do_auto_ocr)
-
-    def _do_auto_ocr(self):
-        if self._current_frame is None:
-            return
-        ocr_pose = self._ocr_current_frame()
-        if ocr_pose is not None:
-            # OCR 不提供高度，保留 PosePanel 中已有的 height
-            old_pose = self._pose_panel.current_pose()
-            if old_pose and old_pose.height > 0:
-                ocr_pose.height = old_pose.height
-            self._pose_panel.set_pose(ocr_pose)
-            self._pose = ocr_pose
-            self._update_selection_mode_state()
-            self._status_label.setText("OCR 已提取姿态，可手动修正后选点测距")
+        self._osd_lookup = None
+        self._start_osd_preprocessor(self._video_path)
 
     # ═══════════════════════════════════════════════════════════════
     # 视频跟踪
@@ -1991,7 +2059,8 @@ class MainWindow(QMainWindow):
             self._lbl_track_status.setText(f"已就绪 ({alive_count}点, 待播放)")
             self._lbl_track_status.setStyleSheet("font-size: 12px; color: #888;")
 
-    def _add_tracker(self, point: tuple, init_distance: float):
+    def _add_tracker(self, point: tuple, init_distance: float,
+                     initial_world_xyz=None):
         """视频模式下为当前选点创建跟踪器（委托 TrackingWorker）"""
         if self._current_frame is None or self._calculator is None:
             return
@@ -2006,7 +2075,8 @@ class MainWindow(QMainWindow):
         self._tracking_worker.set_fps(self._video_worker.fps if self._video_worker else 30.0)
         self._tracking_worker.add_tracker(
             self._current_frame, point, init_distance,
-            self._video_frame_idx, self._get_current_pose())
+            self._video_frame_idx, self._get_current_pose(),
+            initial_world_xyz=initial_world_xyz)
 
         self._tracking_active = True
         self._btn_start_track.setEnabled(False)
@@ -2028,9 +2098,17 @@ class MainWindow(QMainWindow):
         self._tracking_worker.set_fps(self._video_worker.fps if self._video_worker else 30.0)
         points = list(self._selected_points)
         distances = [res.get("slant_distance", 100) for res in self._results[:len(points)]]
+        wc_list = []
+        for res in self._results[:len(points)]:
+            wc = res.get('target_world_coords')
+            if wc:
+                wc_list.append(np.array([float(wc[0]), float(wc[1]), float(wc[2])]))
+            else:
+                wc_list.append(None)
         self._tracking_worker.start_tracking(
             self._current_frame, points, distances,
-            self._video_frame_idx, self._get_current_pose())
+            self._video_frame_idx, self._get_current_pose(),
+            world_coords_list=wc_list if any(w is not None for w in wc_list) else None)
 
         self._tracking_active = True
         self._btn_start_track.setEnabled(False)
@@ -2092,7 +2170,7 @@ class MainWindow(QMainWindow):
         if paused:
             self._btn_play.setText("播放")
             self._show_frame_at(self._video_frame_idx)
-            self._try_auto_ocr()
+            self._refresh_pose_from_lookup()
         else:
             self._btn_play.setText("暂停")
             self._frame_counter = 0
@@ -2102,9 +2180,41 @@ class MainWindow(QMainWindow):
         self._lbl_frame.setText(f"帧: {frame_idx + 1}/{self._video_total_frames}")
         if self._video_worker: self._video_worker.seek(frame_idx)
         self._show_frame_at(frame_idx)
-        self._try_auto_ocr()
-        # P0.2: 若 OSD 缓存就绪, 按 frame_idx 查姿态 (插值) 并刷新到 PosePanel
         self._refresh_pose_from_lookup()
+        self._update_time_label()
+
+    def _seek_relative(self, seconds: float):
+        """相对当前帧跳转 ±秒。Shift+Left/Right 用 ±10s, 普通 Left/Right 用 ±1s。"""
+        if not self._is_video_mode:
+            return
+        delta = int(round(seconds * self._video_fps))
+        new_idx = max(0, min(self._video_total_frames - 1,
+                             self._video_frame_idx + delta))
+        if new_idx == self._video_frame_idx:
+            return
+        # 若在播放中, 暂停以便用户看到新位置
+        was_playing = self._video_worker.is_playing() if self._video_worker else False
+        self._seek_video(new_idx)
+        if was_playing:
+            self._video_worker.resume() if self._video_worker else None
+        self._update_time_label()
+
+    def _on_speed_changed(self, text: str):
+        """播放速度变化: '1×' → 1.0, '2×' → 2.0。"""
+        try:
+            self._play_speed = float(text.rstrip("×xX"))
+        except ValueError:
+            self._play_speed = 1.0
+        if self._video_worker is not None:
+            self._video_worker.set_speed(self._play_speed)
+
+    def _update_time_label(self):
+        """MM:SS / MM:SS 显示。"""
+        if not self._is_video_mode:
+            return
+        cur = int(self._video_frame_idx / self._video_fps) if self._video_fps > 0 else 0
+        tot = int(self._video_total_frames / self._video_fps) if self._video_fps > 0 else 0
+        self._lbl_time.setText(f"{cur // 60:02d}:{cur % 60:02d} / {tot // 60:02d}:{tot % 60:02d}")
 
     def _show_frame_at(self, idx: int):
         if not self._video_path: return
@@ -2129,6 +2239,7 @@ class MainWindow(QMainWindow):
             self._tracking_thread.quit()
             self._tracking_thread.wait(3000)
         self._stop_video_worker()
-        self._stop_osd_worker()
+        if self._osd_preprocessor:
+            self._osd_preprocessor.cancel()
         clear_context()
         super().closeEvent(event)

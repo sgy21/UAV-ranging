@@ -1,8 +1,13 @@
 """标定点管理 — 地面控制点 (GCP) 的持久化存储与查询"""
 import json
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
+
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -43,7 +48,8 @@ class CalibrationManager:
                 )
                 for p in data.get("标定点", [])
             ]
-        except Exception:
+        except Exception as e:
+            logger.warning("calibration_load_failed path=%s err=%s", self._path, e)
             self._points = []
 
     def _save(self):

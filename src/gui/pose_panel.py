@@ -57,15 +57,35 @@ class PosePanel(QWidget):
         self._input_height.editingFinished.connect(self._on_field_edit)
         form.addRow("高度 (m):", self._input_height)
 
-        # P0.3: 地面高程 (用户输入) + AGL (自动 = 高度 - 地面高程)
+        # P0.2: 脱靶量 — 像素不在图像中心时的相机光心修正量
+        self._input_x_offset = QLineEdit("0.0")
+        self._input_x_offset.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self._input_x_offset.setToolTip("OSD 准星相对目标中心的横向像素偏移\n"
+                                        "正值=目标在画面右侧 (相机需左偏)")
+        self._input_x_offset.editingFinished.connect(self._on_field_edit)
+        form.addRow("X 脱靶量 (px):", self._input_x_offset)
+
+        self._input_y_offset = QLineEdit("0.0")
+        self._input_y_offset.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self._input_y_offset.setToolTip("OSD 准星相对目标中心的纵向像素偏移\n"
+                                        "正值=目标在画面下方")
+        self._input_y_offset.editingFinished.connect(self._on_field_edit)
+        form.addRow("Y 脱靶量 (px):", self._input_y_offset)
+
+        # P0.3: 地面高程 (只读, 由左侧"参数配置"输入; AGL 自动显示)
         self._input_ground_elev = QLineEdit("0")
-        self._input_ground_elev.setStyleSheet("font-size: 12px;")
-        self._input_ground_elev.editingFinished.connect(self._on_field_edit)
+        self._input_ground_elev.setReadOnly(True)
+        self._input_ground_elev.setStyleSheet(
+            "font-size: 14px; font-weight: bold; background: #F0F0F0; padding: 2px;")
+        self._input_ground_elev.setToolTip("地面海拔高度 (m) — 请在左侧\"参数配置\"卡片中修改")
         form.addRow("地面高程 (m):", self._input_ground_elev)
 
         self._lbl_agl = QLabel("AGL: —")
-        self._lbl_agl.setStyleSheet("color: #1976d2; font-size: 12px; font-weight: bold;")
-        form.addRow("", self._lbl_agl)
+        self._lbl_agl.setStyleSheet(
+            "color: #1976d2; font-size: 14px; font-weight: bold; padding: 2px;")
+        self._lbl_agl.setToolTip("AGL = 海拔高度 - 地面高程\n"
+                                  "未设高度时显示 '—'")
+        form.addRow("离地高度 (m):", self._lbl_agl)
 
         layout.addWidget(group)
 
@@ -94,17 +114,19 @@ class PosePanel(QWidget):
         pose = self._build_pose_from_fields()
         if pose:
             self._pose = pose
-        self.update_agl_label()
             self.pose_changed.emit(pose)
+        self.update_agl_label()
 
     def _build_pose_from_fields(self) -> DronePose | None:
-        """从四个输入框构建 DronePose，解析失败返回 None"""
+        """从输入框构建 DronePose，解析失败返回 None"""
         try:
             return DronePose(
                 azimuth_angle=float(self._input_azimuth.text()),
                 pitch_angle=float(self._input_pitch.text()),
                 roll_angle=float(self._input_roll.text()),
                 height=float(self._input_height.text()),
+                x_offset=float(self._input_x_offset.text() or 0.0),
+                y_offset=float(self._input_y_offset.text() or 0.0),
             )
         except (ValueError, TypeError) as e:
             logger.warning("event=pose_parse_failed az=%s pitch=%s roll=%s h=%s err=%s",
@@ -130,6 +152,11 @@ class PosePanel(QWidget):
         agl = h - ge
         self._lbl_agl.setText(f"AGL: {agl:.1f} m (海拔 {h:.1f} - 地面 {ge:.1f})")
 
+    def set_ground_elevation(self, value: float):
+        """外部设置地面高程 (由左侧"参数配置"编辑触发) — 更新只读字段 + AGL。"""
+        self._input_ground_elev.setText(f"{value:.1f}")
+        self.update_agl_label()
+
     # ── 程序化填充（文件加载 / OSD 提取） ─────────────────────
 
     def _set_fields(self, pose):
@@ -141,6 +168,8 @@ class PosePanel(QWidget):
             (self._input_pitch, pose.pitch_angle),
             (self._input_roll, pose.roll_angle),
             (self._input_height, pose.height),
+            (self._input_x_offset, getattr(pose, "x_offset", 0.0)),
+            (self._input_y_offset, getattr(pose, "y_offset", 0.0)),
         ]:
             field.blockSignals(True)
             field.setText(f"{value:.2f}")
