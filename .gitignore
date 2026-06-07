@@ -33,3 +33,6 @@ logs/
 
 # Pytest
 .pytest_cache/
+
+# One-time push helper (not source)
+push-to-github.ps1
