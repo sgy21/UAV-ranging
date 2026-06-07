@@ -317,4 +317,6 @@ make clean
 
 ## 许可证
 
-内部项目，暂未开源。
+本项目基于 [MIT License](LICENSE) 开源。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
